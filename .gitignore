@@ -1,0 +1,29 @@
+# ESP-IDF build outputs & generated config
+build/
+**/build/
+sdkconfig
+sdkconfig.old
+**/sdkconfig
+**/sdkconfig.old
+managed_components/
+**/managed_components/
+
+# External vendor reference repositories
+reference/
+
+# Unused LVGL demo media/scripts (~76MB); keep top headers so esp.cmake INCLUDE_DIRS stay valid
+components/lvgl/demos/*
+!components/lvgl/demos/lv_demos.h
+components/lvgl/examples/*
+!components/lvgl/examples/lv_examples.h
+components/lvgl/env_support/cmsis-pack/
+components/lvgl/scripts/
+
+# IDE & OS metadata
+.idea/
+.vscode/
+cmake-build-*/
+.DS_Store
+**/.DS_Store
+*.swp
+*.swo

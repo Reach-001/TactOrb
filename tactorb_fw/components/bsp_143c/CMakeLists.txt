@@ -1,0 +1,25 @@
+idf_component_register(
+    SRCS
+        "src/bsp_i2c.c"
+        "src/bsp_display.c"
+        "src/bsp_touch.c"
+        "src/bsp_audio.c"
+        "src/bsp_power.c"
+        "src/bsp_imu.c"
+        "src/bsp_ioexp.c"
+        "src/bsp_nfc.c"
+        "src/bsp_haptic.c"
+    INCLUDE_DIRS "include"
+    REQUIRES
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_spi
+        esp_driver_i2s
+        esp_lcd
+        esp_adc
+        esp_timer
+        esp_wifi
+        nvs_flash
+        lvgl
+        esp_codec_dev
+)

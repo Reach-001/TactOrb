@@ -1,0 +1,367 @@
+#include "bsp_display.h"
+#include "bsp_pins.h"
+#include "bsp_touch.h"
+
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+
+static const char *TAG = "bsp_display";
+
+/* CO5300 QSPI Opcodes (8-bit cmd + 24-bit addr = (reg << 8)) */
+#define CO5300_OPCODE_WRITE_CMD     0x02
+#define CO5300_OPCODE_WRITE_COLOR   0x32
+
+/* Dual internal SRAM DMA ping-pong buffers: 466 * 32 * 2 = 29,824 bytes x 2 (<32KB single DMA chunk!) */
+#define DISP_BUF_LINES              32
+#define DISP_BUF_PIXELS             (BSP_LCD_H_RES * DISP_BUF_LINES)
+#define LVGL_TASK_STACK_BYTES       16384
+#define LVGL_TASK_PRIORITY          6
+#define LVGL_TASK_CORE              1
+
+static spi_device_handle_t s_spi_dev = NULL;
+static spi_transaction_ext_t s_color_trans;
+static bool s_color_inflight = false;
+
+static lv_disp_draw_buf_t s_draw_buf;
+static lv_disp_drv_t s_disp_drv;
+static lv_disp_t *s_lv_disp = NULL;
+static SemaphoreHandle_t s_lvgl_mutex = NULL;
+static esp_timer_handle_t s_lvgl_tick_timer = NULL;
+
+static uint8_t s_brightness = 85;
+static volatile uint32_t s_fps_counter = 0;
+static volatile uint32_t s_fps_value = 0;
+static volatile uint32_t s_total_frames = 0;
+static volatile uint32_t s_last_frame_us = 0;
+static volatile uint32_t s_max_frame_us = 0;
+static volatile uint32_t s_flush_cnt = 0;
+static volatile uint32_t s_isr_cnt = 0;
+static volatile int s_lvgl_stage = 0;
+static int64_t s_fps_window_start_us = 0;
+static int64_t s_frame_start_us = 0;
+static bool s_in_frame = false;
+
+static void IRAM_ATTR spi_post_trans_cb(spi_transaction_t *t)
+{
+    if (t->user != NULL) {
+        s_isr_cnt++;
+        lv_disp_flush_ready((lv_disp_drv_t *)t->user);
+    }
+}
+
+static void co5300_wait_color_done(void)
+{
+    if (!s_color_inflight) return;
+    spi_transaction_t *rtrans = NULL;
+    esp_err_t err = spi_device_get_trans_result(s_spi_dev, &rtrans, pdMS_TO_TICKS(200));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SPI DMA wait timeout (%s)", esp_err_to_name(err));
+    }
+    s_color_inflight = false;
+}
+
+static esp_err_t co5300_write_cmd(uint8_t reg, const uint8_t *data, size_t len)
+{
+    co5300_wait_color_done();
+
+    spi_transaction_ext_t t = {0};
+    t.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
+    t.command_bits = 8;
+    t.address_bits = 24;
+    t.base.cmd = CO5300_OPCODE_WRITE_CMD;
+    t.base.addr = ((uint32_t)reg) << 8;
+    t.base.length = len * 8;
+    t.base.user = NULL;
+
+    if (len > 0 && len <= 4 && data != NULL) {
+        t.base.flags |= SPI_TRANS_USE_TXDATA;
+        memcpy(t.base.tx_data, data, len);
+    } else if (len > 0 && data != NULL) {
+        t.base.tx_buffer = data;
+    }
+
+    return spi_device_polling_transmit(s_spi_dev, &t.base);
+}
+
+static void lvgl_tick_cb(void *arg)
+{
+    (void)arg;
+    lv_tick_inc(2);
+}
+
+static void lvgl_rounder_cb(lv_disp_drv_t *disp_drv, lv_area_t *area)
+{
+    (void)disp_drv;
+    /* CO5300 mandates 2-pixel alignment on partial windows */
+    area->x1 &= ~1;
+    area->y1 &= ~1;
+    area->x2 |= 1;
+    area->y2 |= 1;
+    if (area->x2 >= BSP_LCD_H_RES) area->x2 = BSP_LCD_H_RES - 1;
+    if (area->y2 >= BSP_LCD_V_RES) area->y2 = BSP_LCD_V_RES - 1;
+}
+
+static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
+{
+    s_lvgl_stage = 20;
+    s_flush_cnt++;
+    if (!s_in_frame) {
+        s_in_frame = true;
+        s_frame_start_us = esp_timer_get_time();
+    }
+
+    uint16_t x1 = (uint16_t)(area->x1 + BSP_LCD_X_GAP);
+    uint16_t x2 = (uint16_t)(area->x2 + BSP_LCD_X_GAP);
+    uint16_t y1 = (uint16_t)(area->y1 + BSP_LCD_Y_GAP);
+    uint16_t y2 = (uint16_t)(area->y2 + BSP_LCD_Y_GAP);
+
+    uint8_t col_data[4] = { (uint8_t)(x1 >> 8), (uint8_t)(x1 & 0xFF),
+                            (uint8_t)(x2 >> 8), (uint8_t)(x2 & 0xFF) };
+    uint8_t row_data[4] = { (uint8_t)(y1 >> 8), (uint8_t)(y1 & 0xFF),
+                            (uint8_t)(y2 >> 8), (uint8_t)(y2 & 0xFF) };
+
+    /* Reap previous DMA transfer (already done via ISR) and set window atomically */
+    co5300_write_cmd(0x2A, col_data, 4);
+    s_lvgl_stage = 21;
+    co5300_write_cmd(0x2B, row_data, 4);
+    s_lvgl_stage = 22;
+
+    size_t pixel_count = (size_t)(area->x2 - area->x1 + 1) * (size_t)(area->y2 - area->y1 + 1);
+    memset(&s_color_trans, 0, sizeof(s_color_trans));
+    s_color_trans.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_MODE_QIO;
+    s_color_trans.command_bits = 8;
+    s_color_trans.address_bits = 24;
+    s_color_trans.base.cmd = CO5300_OPCODE_WRITE_COLOR;
+    s_color_trans.base.addr = ((uint32_t)0x2C) << 8;
+    s_color_trans.base.length = pixel_count * sizeof(lv_color_t) * 8;
+    s_color_trans.base.tx_buffer = color_map;
+    s_color_trans.base.user = drv;
+
+    esp_err_t err = spi_device_queue_trans(s_spi_dev, &s_color_trans.base, pdMS_TO_TICKS(200));
+    s_lvgl_stage = 23;
+    if (err == ESP_OK) {
+        s_color_inflight = true;
+    } else {
+        ESP_LOGE(TAG, "QSPI queue_trans failed (%s), pixels=%u", esp_err_to_name(err), (unsigned)pixel_count);
+        lv_disp_flush_ready(drv);
+    }
+
+    if (lv_disp_flush_is_last(drv)) {
+        int64_t now = esp_timer_get_time();
+        uint32_t dt = (uint32_t)(now - s_frame_start_us);
+        s_last_frame_us = dt;
+        if (dt > s_max_frame_us) {
+            s_max_frame_us = dt;
+        }
+        s_in_frame = false;
+        s_total_frames++;
+        s_fps_counter++;
+        if (s_fps_window_start_us == 0) {
+            s_fps_window_start_us = now;
+        } else if (now - s_fps_window_start_us >= 1000000LL) {
+            s_fps_value = (uint32_t)((s_fps_counter * 1000000ULL) / (uint64_t)(now - s_fps_window_start_us));
+            s_fps_counter = 0;
+            s_fps_window_start_us = now;
+        }
+    }
+}
+
+static esp_err_t co5300_hw_init(void)
+{
+    /* Hardware Reset GPIO */
+    gpio_config_t rst_cfg = {
+        .pin_bit_mask = 1ULL << BSP_LCD_RST_PIN,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&rst_cfg), TAG, "RST GPIO config failed");
+
+    gpio_set_level(BSP_LCD_RST_PIN, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(BSP_LCD_RST_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    /* QSPI Bus @ 80MHz (unused data4..7 explicitly -1 so GPIO0/BOOT is untouched) */
+    spi_bus_config_t bus_cfg = {
+        .sclk_io_num = BSP_LCD_SCLK_PIN,
+        .data0_io_num = BSP_LCD_D0_PIN,
+        .data1_io_num = BSP_LCD_D1_PIN,
+        .data2_io_num = BSP_LCD_D2_PIN,
+        .data3_io_num = BSP_LCD_D3_PIN,
+        .data4_io_num = -1,
+        .data5_io_num = -1,
+        .data6_io_num = -1,
+        .data7_io_num = -1,
+        .max_transfer_sz = DISP_BUF_PIXELS * sizeof(lv_color_t) + 64,
+        .flags = SPICOMMON_BUSFLAG_QUAD | SPICOMMON_BUSFLAG_MASTER,
+    };
+    ESP_RETURN_ON_ERROR(spi_bus_initialize(BSP_LCD_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO),
+                        TAG, "QSPI bus init failed");
+
+    spi_device_interface_config_t dev_cfg = {
+        .mode = 0,
+        .clock_speed_hz = BSP_LCD_SPI_CLK_HZ,
+        .spics_io_num = BSP_LCD_CS_PIN,
+        .flags = SPI_DEVICE_HALFDUPLEX,
+        .queue_size = 4,
+        .post_cb = spi_post_trans_cb,
+    };
+    ESP_RETURN_ON_ERROR(spi_bus_add_device(BSP_LCD_SPI_HOST, &dev_cfg, &s_spi_dev),
+                        TAG, "SPI add device failed");
+
+    /* Official validated CO5300 init sequence (keep brightness 0 until first frame) */
+    static const uint8_t p_00 = 0x00;
+    static const uint8_t p_80 = 0x80;
+    static const uint8_t p_55 = 0x55; /* RGB565 */
+    static const uint8_t p_20 = 0x20; /* BCTRL enable */
+    static const uint8_t p_c0 = 0xC0; /* 180-deg orientation matching Waveshare 1.43C */
+    static const uint8_t p_ff = 0xFF;
+
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0xFE, &p_00, 1), TAG, "cmd 0xFE");
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0xC4, &p_80, 1), TAG, "cmd 0xC4");
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0x3A, &p_55, 1), TAG, "cmd 0x3A");
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0x35, &p_00, 1), TAG, "cmd 0x35 TE");
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0x53, &p_20, 1), TAG, "cmd 0x53");
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0x51, &p_00, 1), TAG, "cmd 0x51 dim");
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0x36, &p_c0, 1), TAG, "cmd 0x36 MADCTL");
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0x63, &p_ff, 1), TAG, "cmd 0x63 HBM");
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0x11, NULL, 0), TAG, "cmd 0x11 SLPOUT");
+    vTaskDelay(pdMS_TO_TICKS(120));
+    ESP_RETURN_ON_ERROR(co5300_write_cmd(0x29, NULL, 0), TAG, "cmd 0x29 DISPON");
+
+    ESP_LOGI(TAG, "CO5300 AMOLED initialized (466x466, native QSPI @ %d MHz, dual %d-line internal DMA)",
+             BSP_LCD_SPI_CLK_HZ / 1000000, DISP_BUF_LINES);
+    return ESP_OK;
+}
+
+static void lvgl_port_task(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "LVGL render task running on Core %d (prio %d)", xPortGetCoreID(), LVGL_TASK_PRIORITY);
+
+    while (1) {
+        uint32_t delay_ms = 16;
+        if (bsp_display_lock(50)) {
+            s_lvgl_stage = 1;
+            delay_ms = lv_timer_handler();
+            s_lvgl_stage = 6;
+            bsp_display_unlock();
+        }
+        if (delay_ms < 2) {
+            delay_ms = 2;
+        } else if (delay_ms > 16) {
+            delay_ms = 16;
+        }
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
+}
+
+esp_err_t bsp_display_init(void)
+{
+    if (s_lv_disp != NULL) {
+        return ESP_OK;
+    }
+
+    s_lvgl_mutex = xSemaphoreCreateRecursiveMutex();
+    ESP_RETURN_ON_FALSE(s_lvgl_mutex != NULL, ESP_ERR_NO_MEM, TAG, "Create LVGL mutex failed");
+
+    ESP_RETURN_ON_ERROR(co5300_hw_init(), TAG, "CO5300 hardware init failed");
+
+    lv_init();
+
+    size_t buf_bytes = DISP_BUF_PIXELS * sizeof(lv_color_t);
+    lv_color_t *buf1 = heap_caps_malloc(buf_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    lv_color_t *buf2 = heap_caps_malloc(buf_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    ESP_RETURN_ON_FALSE(buf1 != NULL && buf2 != NULL, ESP_ERR_NO_MEM, TAG,
+                        "Failed to allocate %u x 2 bytes internal DMA buffers", (unsigned)buf_bytes);
+
+    lv_disp_draw_buf_init(&s_draw_buf, buf1, buf2, DISP_BUF_PIXELS);
+    lv_disp_drv_init(&s_disp_drv);
+    s_disp_drv.hor_res = BSP_LCD_H_RES;
+    s_disp_drv.ver_res = BSP_LCD_V_RES;
+    s_disp_drv.flush_cb = lvgl_flush_cb;
+    s_disp_drv.rounder_cb = lvgl_rounder_cb;
+    s_disp_drv.draw_buf = &s_draw_buf;
+
+    s_lv_disp = lv_disp_drv_register(&s_disp_drv);
+    ESP_RETURN_ON_FALSE(s_lv_disp != NULL, ESP_FAIL, TAG, "lv_disp_drv_register failed");
+
+    if (bsp_touch_is_ready()) {
+        bsp_touch_register_lvgl(s_lv_disp);
+    }
+
+    const esp_timer_create_args_t tick_args = {
+        .callback = lvgl_tick_cb,
+        .name = "lvgl_tick",
+    };
+    ESP_RETURN_ON_ERROR(esp_timer_create(&tick_args, &s_lvgl_tick_timer), TAG, "Tick timer create");
+    ESP_RETURN_ON_ERROR(esp_timer_start_periodic(s_lvgl_tick_timer, 2000), TAG, "Tick timer start");
+
+    BaseType_t ok = xTaskCreatePinnedToCore(lvgl_port_task, "lvgl_task",
+                                            LVGL_TASK_STACK_BYTES, NULL,
+                                            LVGL_TASK_PRIORITY, NULL, LVGL_TASK_CORE);
+    ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "Create lvgl_task failed");
+
+    return ESP_OK;
+}
+
+esp_err_t bsp_display_set_brightness(uint8_t percent)
+{
+    if (percent > 100) percent = 100;
+    s_brightness = percent;
+    if (!s_spi_dev) return ESP_ERR_INVALID_STATE;
+
+    uint8_t val = (uint8_t)((uint32_t)percent * 255 / 100);
+    if (bsp_display_lock(100)) {
+        esp_err_t err = co5300_write_cmd(0x51, &val, 1);
+        bsp_display_unlock();
+        return err;
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
+uint8_t bsp_display_get_brightness(void)
+{
+    return s_brightness;
+}
+
+bool bsp_display_lock(uint32_t timeout_ms)
+{
+    if (!s_lvgl_mutex) return false;
+    TickType_t ticks = (timeout_ms == 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    return xSemaphoreTakeRecursive(s_lvgl_mutex, ticks) == pdTRUE;
+}
+
+void bsp_display_unlock(void)
+{
+    if (s_lvgl_mutex) {
+        xSemaphoreGiveRecursive(s_lvgl_mutex);
+    }
+}
+
+void bsp_display_get_stats(bsp_display_stats_t *stats)
+{
+    if (!stats) return;
+    stats->fps = s_fps_value;
+    stats->last_frame_us = s_last_frame_us;
+    stats->max_frame_us = s_max_frame_us;
+    stats->total_frames = s_total_frames;
+    stats->flush_cnt = s_flush_cnt;
+    stats->isr_cnt = s_isr_cnt;
+    stats->stage = s_lvgl_stage;
+}
+
+lv_disp_t *bsp_display_get_lv_disp(void)
+{
+    return s_lv_disp;
+}

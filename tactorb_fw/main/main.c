@@ -21,6 +21,50 @@
 
 static const char *TAG = "tactorb_main";
 
+/* Apple-style boot welcome: the 3-note chime (C5 -> E5 -> G5) and the
+ * haptic land on the same beat - a light TICK on each of the first two
+ * notes, a firm CLICK on the final note, like one gesture. The haptic
+ * is queued just before each note's audio starts, so sound and touch
+ * coincide within a few ms. Waits for a first-boot F0 calibration to
+ * finish first, so the beats are never swallowed by detection. */
+typedef struct {
+    uint16_t freq_hz;
+    bsp_haptic_effect_t effect;
+    const char *name;
+} boot_beat_t;
+
+static void boot_welcome_task(void *arg)
+{
+    (void)arg;
+
+    /* Wait for the haptic driver, and for a first-boot F0 calibration
+     * to finish (the worker drops taps while it runs). */
+    for (int i = 0; i < 60; i++) {
+        bsp_haptic_status_t st = {0};
+        bsp_haptic_get_status(&st);
+        if (st.ready && !st.f0_calibrating) break;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    static const boot_beat_t beats[3] = {
+        { 523, BSP_HAPTIC_TICK,  "C5 + TICK"  },
+        { 659, BSP_HAPTIC_TICK,  "E5 + TICK"  },
+        { 784, BSP_HAPTIC_CLICK, "G5 + CLICK" },
+    };
+    for (int i = 0; i < 3; i++) {
+        /* Haptic first, then the note: the LRA fires in ~1ms, the
+         * speaker starts as soon as the first DMA chunk lands. */
+        esp_err_t hap_err = bsp_haptic_play_async(beats[i].effect);
+        esp_err_t aud_err = bsp_audio_play_tone(beats[i].freq_hz, 160);
+        ESP_LOGI(TAG, "Boot welcome beat %d: %s (haptic %s, audio %s)", i + 1,
+                 beats[i].name,
+                 hap_err == ESP_OK ? "ok" : "skipped",
+                 aud_err == ESP_OK ? "ok" : "skipped");
+    }
+    ESP_LOGI(TAG, "Boot welcome done (chime + haptic)");
+    vTaskDelete(NULL);
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "=======================================================");
@@ -79,8 +123,11 @@ void app_main(void)
     }
     bsp_display_set_brightness(85);
 
-    /* Play a brief pleasant startup chime to confirm speaker right away */
-    bsp_audio_play_chime_async();
+    /* Coordinated boot welcome: chime + haptic on the same beat, once the
+     * screen is lit. Runs in its own task so the BOOT supervisor below
+     * starts immediately. */
+    xTaskCreatePinnedToCore(boot_welcome_task, "boot_welcome",
+                            4096, NULL, 4, NULL, 0);
 
     ESP_LOGI(TAG, "TactOrb 1.43C ready! Short-press BOOT = force exit to Home; Hold 2.5s = reboot.");
 

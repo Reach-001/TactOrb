@@ -1025,6 +1025,20 @@ static void on_hap_rail_cycle(lv_event_t *e)
     refresh_haptic_controls();
 }
 
+static void on_hap_f0_cal(lv_event_t *e)
+{
+    (void)e;
+    /* Runs in a background task; keep the device flat on a table and
+     * don't tap anything until the status line reports the result. */
+    if (bsp_haptic_calibrate_f0_async() == ESP_OK) {
+        if (s_lbl_hap_stat) {
+            lv_label_set_text(s_lbl_hap_stat, "F0 calibrating... keep flat");
+        }
+    } else {
+        refresh_haptic_controls();
+    }
+}
+
 static void on_hap_gain_cycle(lv_event_t *e)
 {
     (void)e;
@@ -1163,6 +1177,20 @@ static void build_page_haptic(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_lbl_hap_stat, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_lbl_hap_stat, COL_MUTED, 0);
     lv_obj_align(s_lbl_hap_stat, LV_ALIGN_CENTER, 0, 134);
+
+    /* F0 auto-calibration (chip-native BEMF detection, 3x median, NVS saved) */
+    lv_obj_t *b_f0 = lv_btn_create(parent);
+    lv_obj_set_size(b_f0, 180, 40);
+    lv_obj_align(b_f0, LV_ALIGN_CENTER, 0, 178);
+    style_pill_btn(b_f0, COL_CARD);
+    lv_obj_set_style_border_width(b_f0, 1, 0);
+    lv_obj_set_style_border_color(b_f0, COL_GREEN, 0);
+    lv_obj_add_event_cb(b_f0, on_hap_f0_cal, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lf0 = lv_label_create(b_f0);
+    lv_label_set_text(lf0, "F0 CAL");
+    lv_obj_set_style_text_font(lf0, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(lf0, COL_GREEN, 0);
+    lv_obj_center(lf0);
 }
 
 /* =========================== Timers ====================================== */
@@ -1385,10 +1413,13 @@ static void telemetry_timer_cb(lv_timer_t *t)
     if (s_active_page == 7) {
         bsp_haptic_status_t hs;
         bsp_haptic_get_status(&hs);
+        /* Also refresh the frequency label: F0 calibration runs in a
+         * background task and changes freq_hz without a button tap. */
+        refresh_haptic_controls();
         if (s_lbl_hap_stat) {
             lv_label_set_text(s_lbl_hap_stat, hs.status_msg);
             lv_obj_set_style_text_color(s_lbl_hap_stat,
-                                        (hs.last_sysint & 0xE6) ? COL_RED :
+                                        (hs.last_sysint & 0xA6) ? COL_RED :
                                         (hs.ready ? COL_GREEN : COL_MUTED), 0);
         }
     }

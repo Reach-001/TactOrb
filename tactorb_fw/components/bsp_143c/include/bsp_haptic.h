@@ -32,7 +32,14 @@ typedef struct {
     bsp_haptic_rail_t rail;
     uint8_t last_sysint;       /* Last read SYSINT (0x02) fault/done flags */
     uint32_t play_count;
-    char status_msg[48];
+    /* F0 auto-calibration (AW86927 CONT-mode BEMF detection, datasheet §CONT) */
+    uint16_t f0_hz;            /* Measured LRA resonance, 0 = not measured yet */
+    bool f0_valid;             /* True when f0_hz passed the spread check */
+    bool f0_calibrating;       /* True while a calibration run is in progress */
+    uint16_t f0_code;          /* Raw CONTRD14/15 code: F0 = 384000 / code */
+    uint32_t fault_count;      /* Total real-fault (SCP/UVL/OCD/OT) events seen */
+    bool fault_locked;         /* True after too many faults: playback off until reboot */
+    char status_msg[64];
 } bsp_haptic_status_t;
 
 esp_err_t bsp_haptic_init(void);
@@ -40,6 +47,12 @@ bool bsp_haptic_is_ready(void);
 
 /* Non-blocking playback request (safe to call from LVGL UI thread) */
 esp_err_t bsp_haptic_play_async(bsp_haptic_effect_t effect);
+
+/* F0 auto-calibration: runs the chip-native BEMF detection 3x in a
+ * background task, takes the median, sets freq_hz to the measured F0
+ * and saves it to NVS. Safe to call from the LVGL thread; returns
+ * ESP_ERR_INVALID_STATE if a calibration is already running. */
+esp_err_t bsp_haptic_calibrate_f0_async(void);
 
 /* Live tuning setters for LRA resonance exploration */
 void bsp_haptic_set_freq(uint16_t freq_hz);

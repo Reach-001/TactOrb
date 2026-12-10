@@ -44,6 +44,37 @@ static volatile uint8_t s_mic2_lvl = 0;
 static volatile uint8_t s_volume = 80;
 static volatile uint32_t s_rec_ms = 3000;
 
+/* Synthesize and play one sine note (fundamental + 2nd harmonic, fast
+ * attack + exponential decay) through the speaker. Blocks until the note
+ * has been written to the I2S DMA stream, so the caller can time a haptic
+ * tap to the acoustic onset. */
+static void play_note(float freq, int total_samples)
+{
+    const int chunk_frames = 256;
+    int done = 0;
+    while (done < total_samples) {
+        int todo = total_samples - done;
+        if (todo > chunk_frames) todo = chunk_frames;
+        for (int i = 0; i < todo; i++) {
+            int idx = done + i;
+            float t = (float)idx / (float)AUDIO_SAMPLE_RATE;
+            float env = 1.0f;
+            if (idx < 120) {
+                env = (float)idx / 120.0f;
+            } else {
+                env = expf(-4.5f * (float)(idx - 120) / (float)total_samples);
+            }
+            float s = (0.75f * sinf(2.0f * (float)M_PI * freq * t) +
+                       0.25f * sinf(2.0f * (float)M_PI * (freq * 2.0f) * t)) * env;
+            int16_t pcm = (int16_t)(s * 18000.0f);
+            s_chime_buf[i * 2]     = pcm;
+            s_chime_buf[i * 2 + 1] = pcm;
+        }
+        esp_codec_dev_write(s_spk_dev, s_chime_buf, (int)(todo * 4));
+        done += todo;
+    }
+}
+
 static void play_pleasant_chime(void)
 {
     if (!s_spk_ready || !s_spk_dev) return;
@@ -51,37 +82,30 @@ static void play_pleasant_chime(void)
     /* 3-note ascending C5 -> E5 -> G5 harmonic chime (total ~480ms) */
     const float notes[3] = { 523.25f, 659.25f, 783.99f };
     const int samples_per_note = (AUDIO_SAMPLE_RATE * 160) / 1000;
-    const int chunk_frames = 256;
 
     for (int n = 0; n < 3; n++) {
-        float freq = notes[n];
-        int done = 0;
-        while (done < samples_per_note) {
-            int todo = samples_per_note - done;
-            if (todo > chunk_frames) todo = chunk_frames;
-            for (int i = 0; i < todo; i++) {
-                int idx = done + i;
-                float t = (float)idx / (float)AUDIO_SAMPLE_RATE;
-                float env = 1.0f;
-                if (idx < 120) {
-                    env = (float)idx / 120.0f;
-                } else {
-                    env = expf(-4.5f * (float)(idx - 120) / (float)samples_per_note);
-                }
-                float s = (0.75f * sinf(2.0f * (float)M_PI * freq * t) +
-                           0.25f * sinf(2.0f * (float)M_PI * (freq * 2.0f) * t)) * env;
-                int16_t pcm = (int16_t)(s * 18000.0f);
-                s_chime_buf[i * 2]     = pcm;
-                s_chime_buf[i * 2 + 1] = pcm;
-            }
-            esp_codec_dev_write(s_spk_dev, s_chime_buf, (int)(todo * 4));
-            done += todo;
-        }
+        play_note(notes[n], samples_per_note);
     }
 
     /* Flush brief silence so speaker doesn't pop */
     memset(s_chime_buf, 0, sizeof(s_chime_buf));
     esp_codec_dev_write(s_spk_dev, s_chime_buf, sizeof(s_chime_buf));
+}
+
+esp_err_t bsp_audio_play_tone(uint16_t freq_hz, uint16_t dur_ms)
+{
+    if (!s_spk_ready || !s_spk_dev) return ESP_ERR_INVALID_STATE;
+    if (freq_hz < 100) freq_hz = 100;
+    if (freq_hz > 4000) freq_hz = 4000;
+    if (dur_ms < 40) dur_ms = 40;
+    if (dur_ms > 1000) dur_ms = 1000;
+    if (s_state != BSP_AUDIO_STATE_IDLE) return ESP_ERR_INVALID_STATE;
+
+    s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
+    int total_samples = (AUDIO_SAMPLE_RATE * (int)dur_ms) / 1000;
+    play_note((float)freq_hz, total_samples);
+    s_state = BSP_AUDIO_STATE_IDLE;
+    return ESP_OK;
 }
 
 static uint8_t compute_level_pct(int32_t peak)

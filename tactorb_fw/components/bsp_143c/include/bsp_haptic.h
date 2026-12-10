@@ -17,11 +17,10 @@ typedef enum {
 } bsp_haptic_effect_t;
 
 typedef enum {
-    BSP_HAPTIC_RAIL_VBAT = 0,  /* Bypass boost (~4.0V VBAT direct, ultra-gentle) */
-    BSP_HAPTIC_RAIL_6V0,       /* 6.0V Auto-Boost */
-    BSP_HAPTIC_RAIL_6V5,       /* 6.5V Auto-Boost (recommended default for 9R iPhone 16P LRA) */
-    BSP_HAPTIC_RAIL_7V5,       /* 7.5V Auto-Boost */
-    BSP_HAPTIC_RAIL_8V5,       /* 8.5V Auto-Boost (max punch for short clicks) */
+    BSP_HAPTIC_RAIL_5V0 = 0,   /* 5.0V Auto-Boost (ultra-gentle) */
+    BSP_HAPTIC_RAIL_5V5,       /* 5.5V Auto-Boost */
+    BSP_HAPTIC_RAIL_6V0,       /* 6.0V Auto-Boost (safe default for 9R iPhone 16P LRA) */
+    BSP_HAPTIC_RAIL_6V5,       /* 6.5V Auto-Boost (max safe rail for 9R LRA; avoids >=7.5V OCD latch) */
 } bsp_haptic_rail_t;
 
 typedef struct {

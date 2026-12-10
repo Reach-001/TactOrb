@@ -972,12 +972,11 @@ static void build_page_nfc(lv_obj_t *parent)
 static const char *haptic_rail_str(bsp_haptic_rail_t r)
 {
     switch (r) {
-        case BSP_HAPTIC_RAIL_VBAT: return "BST 5.0V";
-        case BSP_HAPTIC_RAIL_6V0:  return "BST 6.0V";
-        case BSP_HAPTIC_RAIL_6V5:  return "BST 6.5V";
-        case BSP_HAPTIC_RAIL_7V5:  return "BST 7.5V";
-        case BSP_HAPTIC_RAIL_8V5:  return "BST 8.5V";
-        default:                   return "BST 6.5V";
+        case BSP_HAPTIC_RAIL_5V0: return "BST 5.0V";
+        case BSP_HAPTIC_RAIL_5V5: return "BST 5.5V";
+        case BSP_HAPTIC_RAIL_6V0: return "BST 6.0V";
+        case BSP_HAPTIC_RAIL_6V5: return "BST 6.5V";
+        default:                  return "BST 6.0V";
     }
 }
 
@@ -1021,7 +1020,7 @@ static void on_hap_rail_cycle(lv_event_t *e)
     (void)e;
     bsp_haptic_status_t hs;
     bsp_haptic_get_status(&hs);
-    bsp_haptic_rail_t next = (bsp_haptic_rail_t)(((int)hs.rail + 1) % 5);
+    bsp_haptic_rail_t next = (bsp_haptic_rail_t)(((int)hs.rail + 1) % 4);
     bsp_haptic_set_rail(next);
     refresh_haptic_controls();
 }

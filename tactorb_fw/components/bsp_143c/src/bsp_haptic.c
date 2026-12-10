@@ -17,6 +17,7 @@ static const char *TAG = "bsp_haptic";
 
 /* AW86927 Register Map (verified against upstream Linux drivers/input/misc/aw86927.c) */
 #define REG_RSTCFG          0x00
+#define REG_SYSST           0x01
 #define REG_SYSINT          0x02
 #define REG_SYSINTM         0x03
 #define REG_PLAYCFG1        0x06
@@ -67,13 +68,12 @@ static const char *TAG = "bsp_haptic";
 #define AW86927_RAM_BASE    0x0800
 #define AW86927_SR_HZ       24000.0f
 
-/* PLAYCFG1 BST_VOUT = 3500mV + code * 62.5mV (all with BST_MODE=1 for reliable RAM_GO) */
+/* PLAYCFG1 BST_VOUT = 3500mV + code * 62.5mV (capped at 6.5V for 9R iPhone 16P LRA safety) */
 static const uint8_t s_rail_code[] = {
-    [BSP_HAPTIC_RAIL_VBAT] = 0x18, /* 5000 mV (ultra-gentle low boost) */
-    [BSP_HAPTIC_RAIL_6V0]  = 0x28, /* 6000 mV */
-    [BSP_HAPTIC_RAIL_6V5]  = 0x30, /* 6500 mV */
-    [BSP_HAPTIC_RAIL_7V5]  = 0x40, /* 7500 mV */
-    [BSP_HAPTIC_RAIL_8V5]  = 0x50, /* 8500 mV */
+    [BSP_HAPTIC_RAIL_5V0] = 0x18, /* 5000 mV */
+    [BSP_HAPTIC_RAIL_5V5] = 0x20, /* 5500 mV */
+    [BSP_HAPTIC_RAIL_6V0] = 0x28, /* 6000 mV */
+    [BSP_HAPTIC_RAIL_6V5] = 0x30, /* 6500 mV */
 };
 
 static i2c_master_dev_handle_t s_dev = NULL;
@@ -86,7 +86,7 @@ static bsp_haptic_status_t s_st = {
     .chip_id = 0,
     .freq_hz = 150, /* iPhone 16 Pro 9R wideband X-axis LRA sweet-spot start */
     .gain_pct = 65,
-    .rail = BSP_HAPTIC_RAIL_6V5,
+    .rail = BSP_HAPTIC_RAIL_6V0,
     .last_sysint = 0,
     .play_count = 0,
     .status_msg = "Not initialized",
@@ -226,8 +226,8 @@ static esp_err_t aw_hw_configure(void)
     uint16_t rl_code = (uint16_t)(((uint16_t)(r1 & 0x03) << 8) | r2);
     ESP_LOGI(TAG, "AW LRA RL raw=%u (0x%02X %02X)", (unsigned)rl_code, r1, r2);
 
-    /* Safe default boost voltage (6.5V), RAM mode, VBAT SW mode */
-    ESP_RETURN_ON_ERROR(aw_write(REG_PLAYCFG1, (uint8_t)(0x80 | s_rail_code[BSP_HAPTIC_RAIL_6V5])), TAG, "PLAYCFG1");
+    /* Safe default boost voltage (6.0V), RAM mode, VBAT SW mode */
+    ESP_RETURN_ON_ERROR(aw_write(REG_PLAYCFG1, (uint8_t)(0x80 | s_rail_code[BSP_HAPTIC_RAIL_6V0])), TAG, "PLAYCFG1");
     ESP_RETURN_ON_ERROR(aw_update_bits(REG_PLAYCFG3, 0x13, 0x00), TAG, "PLAYCFG3");
     ESP_RETURN_ON_ERROR(aw_update_bits(REG_VBATCTRL, 0x40, 0x00), TAG, "VBATCTRL");
 
@@ -348,6 +348,27 @@ static size_t synth_waveform(bsp_haptic_effect_t eff, uint16_t freq_hz, bool *ou
     return n;
 }
 
+static esp_err_t aw_clear_fault_and_recover(void)
+{
+    uint8_t sysint = 0, sysst = 0;
+    aw_read(REG_SYSINT, &sysint);
+    aw_read(REG_SYSST, &sysst);
+    ESP_LOGW(TAG, "Clearing AW86927 fault (SYSINT=0x%02X SYSST=0x%02X) via reset+reinit",
+             sysint, sysst);
+
+    /* Hard shutdown via AW_RSTN (25ms allows VREG/PVDD discharge to clear analog OCD latch),
+     * followed by software reset + full re-configure */
+    if (bsp_ioexp_is_ready()) {
+        bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, false);
+        vTaskDelay(pdMS_TO_TICKS(25));
+        bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, true);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    aw_write(REG_RSTCFG, 0xAA);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    return aw_hw_configure();
+}
+
 static void trigger_sram_play(bsp_haptic_rail_t rail, uint8_t gain_pct, bool loop_inf, uint32_t dur_ms)
 {
     uint8_t vout = (uint8_t)(0x80 | s_rail_code[rail]); /* BST_MODE=1 + VREFSET */
@@ -378,15 +399,20 @@ static void trigger_sram_play(bsp_haptic_rail_t rail, uint8_t gain_pct, bool loo
         aw_wait_standby(40);
     }
 
+    uint8_t sysst = 0, glb = 0;
     aw_read(REG_SYSINT, &sysint);
+    aw_read(REG_SYSST, &sysst);
+    aw_read(REG_GLBRD5, &glb);
     portENTER_CRITICAL(&s_lock);
     s_st.last_sysint = sysint;
     portEXIT_CRITICAL(&s_lock);
 
     if (sysint & 0xE6) {
-        ESP_LOGW(TAG, "AW86927 SYSINT fault flags=0x%02X (SCP=%d OVP=%d UVL=%d OCD=%d OT=%d)",
-                 sysint, (sysint >> 7) & 1, (sysint >> 6) & 1,
+        ESP_LOGW(TAG, "AW86927 FAULT INT=0x%02X ST=0x%02X GLB=0x%02X (SCP=%d OVP=%d UVL=%d OCD=%d OT=%d)",
+                 sysint, sysst, glb, (sysint >> 7) & 1, (sysint >> 6) & 1,
                  (sysint >> 5) & 1, (sysint >> 2) & 1, (sysint >> 1) & 1);
+        /* Immediately clear & reset chip so protection does not stay latched */
+        aw_clear_fault_and_recover();
     }
 }
 
@@ -416,6 +442,12 @@ static void haptic_worker_task(void *arg)
 
         /* Blank IMU ZUPT calibration during motor vibration */
         bsp_imu_set_vibration_blanking(true);
+
+        /* Clear any residual latched fault before uploading SRAM waveform */
+        uint8_t pre_int = 0;
+        if (aw_read(REG_SYSINT, &pre_int) == ESP_OK && (pre_int & 0xE6)) {
+            aw_clear_fault_and_recover();
+        }
 
         if (aw_upload_sram_wave(s_wave_buf, n) == ESP_OK) {
             trigger_sram_play(rail, gain, loop_inf, dur_ms);
@@ -538,7 +570,7 @@ void bsp_haptic_set_gain(uint8_t gain_pct)
 
 void bsp_haptic_set_rail(bsp_haptic_rail_t rail)
 {
-    if (rail > BSP_HAPTIC_RAIL_8V5) rail = BSP_HAPTIC_RAIL_8V5;
+    if (rail > BSP_HAPTIC_RAIL_6V5) rail = BSP_HAPTIC_RAIL_6V5;
     portENTER_CRITICAL(&s_lock);
     s_st.rail = rail;
     portEXIT_CRITICAL(&s_lock);

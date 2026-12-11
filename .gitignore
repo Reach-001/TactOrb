@@ -27,3 +27,7 @@ cmake-build-*/
 **/.DS_Store
 *.swp
 *.swo
+
+# TactOrb campus card keys — secret material, never commit
+tactorb_fw/components/bsp_143c/include/campus_key.h
+tactorb_fw/components/bsp_143c/include/campus_keys.h

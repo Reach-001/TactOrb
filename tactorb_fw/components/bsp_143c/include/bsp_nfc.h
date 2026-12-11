@@ -12,6 +12,7 @@ typedef enum {
     BSP_NFC_MODE_CARD1 = 0,     /* Passive CUID Card 1 (SW1=0, SW2=0, PN7160 OFF) */
     BSP_NFC_MODE_CARD2 = 1,     /* Passive CUID Card 2 (SW1=0, SW2=1, PN7160 OFF) */
     BSP_NFC_MODE_ACTIVE = 2,    /* Active PN7160 NCI 2.0 Reader (SW1=1, VEN=1) */
+    BSP_NFC_MODE_CE = 3,        /* PN7160 NCI 2.0 Card Emulation, T4T NDEF (SW1=1, VEN=1) */
 } bsp_nfc_mode_t;
 
 typedef enum {
@@ -49,6 +50,11 @@ typedef struct {
     uint8_t sak;
     char tech_name[24];
     char card_type[28];
+
+    /* PN7160 Card Emulation (CE mode): phone tapped the device */
+    bool ce_active;
+    uint32_t ce_tap_count;
+    bool ce_ndef_read;
 } bsp_nfc_status_t;
 
 esp_err_t bsp_nfc_init(void);

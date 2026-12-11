@@ -95,7 +95,7 @@ static float s_ball_x = 0.0f, s_ball_y = 0.0f;
 static float s_ball_vx = 0.0f, s_ball_vy = 0.0f;
 
 /* Page 6: NFC & RF Switch */
-static lv_obj_t *s_btn_nfc[3] = {0};
+static lv_obj_t *s_btn_nfc[4] = {0};
 static lv_obj_t *s_lbl_nfc_io = NULL;
 static lv_obj_t *s_lbl_nfc_stat = NULL;
 static lv_obj_t *s_lbl_nfc_uid = NULL;
@@ -883,8 +883,8 @@ static void build_page_imu(lv_obj_t *parent)
 
 static void update_nfc_btn_styles(bsp_nfc_mode_t mode)
 {
-    const lv_color_t active_cols[3] = { COL_GREEN, COL_BLUE, COL_ORANGE };
-    for (int i = 0; i < 3; i++) {
+    const lv_color_t active_cols[4] = { COL_GREEN, COL_BLUE, COL_ORANGE, COL_PURPLE };
+    for (int i = 0; i < 4; i++) {
         if (!s_btn_nfc[i]) continue;
         if ((int)mode == i) {
             lv_obj_set_style_bg_color(s_btn_nfc[i], active_cols[i], 0);
@@ -912,12 +912,12 @@ static void build_page_nfc(lv_obj_t *parent)
     lv_obj_set_style_text_color(lbl_t, COL_GREEN, 0);
     lv_obj_align(lbl_t, LV_ALIGN_TOP_MID, 0, 52);
 
-    /* 3 Mode Selector Pills: CARD 1 | CARD 2 | ACTIVE */
-    static const char *names[3] = { "CARD 1", "CARD 2", "ACTIVE" };
-    const lv_coord_t xs[3] = { -114, 0, 114 };
-    for (int i = 0; i < 3; i++) {
+    /* 4 Mode Selector Pills: CARD 1 | CARD 2 | ACTIVE | CE */
+    static const char *names[4] = { "CARD 1", "CARD 2", "ACTIVE", "CE" };
+    const lv_coord_t xs[4] = { -126, -42, 42, 126 };
+    for (int i = 0; i < 4; i++) {
         lv_obj_t *b = lv_btn_create(parent);
-        lv_obj_set_size(b, 102, 44);
+        lv_obj_set_size(b, 72, 44);
         lv_obj_align(b, LV_ALIGN_CENTER, xs[i], -104);
         style_pill_btn(b, COL_CARD);
         lv_obj_add_event_cb(b, on_nfc_mode_btn, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -1401,6 +1401,19 @@ static void telemetry_timer_cb(lv_timer_t *t)
                                           ns.pn7160_ack ? "ACK OK" : "NACK",
                                           ns.irq_pin_seen_high ? 1 : 0);
                 }
+            }
+        } else if (ns.mode == BSP_NFC_MODE_CE) {
+            if (ns.ce_active) {
+                lv_label_set_text_fmt(s_lbl_nfc_uid, "PHONE TAPPED #%lu",
+                                      (unsigned long)ns.ce_tap_count);
+            } else {
+                lv_label_set_text_static(s_lbl_nfc_uid, "CE Listen: tap phone");
+            }
+            if (ns.ce_ndef_read) {
+                lv_label_set_text_fmt(s_lbl_nfc_type, "NDEF URL sent | taps #%lu",
+                                      (unsigned long)ns.ce_tap_count);
+            } else {
+                lv_label_set_text_static(s_lbl_nfc_type, "NDEF: weixin://dl/chat");
             }
         } else {
             lv_label_set_text_static(s_lbl_nfc_uid,

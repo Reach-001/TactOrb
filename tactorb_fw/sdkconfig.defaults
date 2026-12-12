@@ -61,3 +61,9 @@ CONFIG_LV_FONT_MONTSERRAT_48=y
 CONFIG_LV_FONT_DEFAULT_MONTSERRAT_18=y
 CONFIG_LV_USE_PERF_MONITOR=n
 CONFIG_LV_USE_MEM_MONITOR=n
+
+# Custom display and Chinese fonts use LVGL compressed bitmaps
+CONFIG_LV_USE_FONT_COMPRESSED=y
+
+# Allow multiple SNTP servers (Aliyun, CN pool, Tencent)
+CONFIG_LWIP_SNTP_MAX_SERVERS=3

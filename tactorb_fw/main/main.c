@@ -17,7 +17,8 @@
 #include "bsp_pins.h"
 #include "bsp_power.h"
 #include "bsp_touch.h"
-#include "hw_diag_ui.h"
+#include "bsp_wifi_time.h"
+#include "app_ui.h"
 
 static const char *TAG = "tactorb_main";
 
@@ -27,12 +28,6 @@ static const char *TAG = "tactorb_main";
  * is queued just before each note's audio starts, so sound and touch
  * coincide within a few ms. Waits for a first-boot F0 calibration to
  * finish first, so the beats are never swallowed by detection. */
-typedef struct {
-    uint16_t freq_hz;
-    bsp_haptic_effect_t effect;
-    const char *name;
-} boot_beat_t;
-
 static void boot_welcome_task(void *arg)
 {
     (void)arg;
@@ -42,26 +37,17 @@ static void boot_welcome_task(void *arg)
     for (int i = 0; i < 60; i++) {
         bsp_haptic_status_t st = {0};
         bsp_haptic_get_status(&st);
-        if (st.ready && !st.f0_calibrating) break;
+        if (st.fault_locked || (st.ready && !st.f0_calibrating)) break;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 
-    static const boot_beat_t beats[3] = {
-        { 523, BSP_HAPTIC_TICK,  "C5 + TICK"  },
-        { 659, BSP_HAPTIC_TICK,  "E5 + TICK"  },
-        { 784, BSP_HAPTIC_CLICK, "G5 + CLICK" },
-    };
-    for (int i = 0; i < 3; i++) {
-        /* Haptic first, then the note: the LRA fires in ~1ms, the
-         * speaker starts as soon as the first DMA chunk lands. */
-        esp_err_t hap_err = bsp_haptic_play_async(beats[i].effect);
-        esp_err_t aud_err = bsp_audio_play_tone(beats[i].freq_hz, 160);
-        ESP_LOGI(TAG, "Boot welcome beat %d: %s (haptic %s, audio %s)", i + 1,
-                 beats[i].name,
-                 hap_err == ESP_OK ? "ok" : "skipped",
-                 aud_err == ESP_OK ? "ok" : "skipped");
+    esp_err_t aud_err = bsp_audio_play_boot_chime();
+    if (aud_err != ESP_OK) {
+        /* Fallback haptic-only welcome if speaker wasn't ready */
+        bsp_haptic_play_async(HAP_CONFIRM);
     }
-    ESP_LOGI(TAG, "Boot welcome done (chime + haptic)");
+    ESP_LOGI(TAG, "Boot welcome done (audio=%s, haptic=%s)",
+             esp_err_to_name(aud_err), bsp_haptic_is_ready() ? "ready" : "unavailable");
     vTaskDelete(NULL);
 }
 
@@ -107,6 +93,9 @@ void app_main(void)
     bsp_imu_init();
     bsp_nfc_init();
     bsp_haptic_init();
+    if (bsp_wifi_time_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi/SNTP time init failed; running offline");
+    }
 
     /* Full bus scan after Touch reset and Audio LDO power-up */
     bsp_i2c_scan_result_t scan_res = {0};
@@ -115,9 +104,11 @@ void app_main(void)
     /* 4. High-Speed 80MHz Native QSPI CO5300 AMOLED + Core 1 LVGL Engine */
     ESP_ERROR_CHECK(bsp_display_init());
 
-    /* 5. Build 60FPS Hardware Diagnostic UI, render first frame, then turn on AMOLED brightness */
+    /* 5. Build the product watch face (app_ui), render first frame, then turn on AMOLED brightness.
+     * The hardware diagnostic UI (hw_diag_ui) stays in the repo but is not
+     * shown by default; re-enable it by calling hw_diag_ui_create() here. */
     if (bsp_display_lock(1000)) {
-        hw_diag_ui_create(&scan_res);
+        app_ui_create();
         lv_refr_now(bsp_display_get_lv_disp());
         bsp_display_unlock();
     }
@@ -129,42 +120,85 @@ void app_main(void)
     xTaskCreatePinnedToCore(boot_welcome_task, "boot_welcome",
                             4096, NULL, 4, NULL, 0);
 
-    ESP_LOGI(TAG, "TactOrb 1.43C ready! Short-press BOOT = force exit to Home; Hold 2.5s = reboot.");
+    ESP_LOGI(TAG, "TactOrb 1.43C ready! BOOT 1x = home, 2x = switch NFC card, hold 2.5s = reboot.");
 
-    /* Core 0 physical BOOT button supervisor:
-     * - Short press on any sub-page (1..4): force stop mic monitor & jump back to Page 0 (Home)
+    /* Core 0 physical BOOT button supervisor (20ms poll):
+     * - Single short press (<2.5s, no 2nd press within 340ms): return to HOME / wake AOD
+     * - Double click (2 short presses within 340ms): blind-op NFC CARD 1 <-> CARD 2
+     *   (Card 1 = 1 CLICK, Card 2 = DOUBLE CLICK) + open Wallet if awake
      * - Long press >= 2.5s anywhere: hardware failsafe reboot */
-    uint32_t last_boot_cnt = bsp_power_boot_get_press_count();
+    bool prev_pressed = false;
     uint32_t hold_ms = 0;
+    uint8_t click_cnt = 0;
+    uint32_t click_wait_ms = 0;
+    bool nfc_pending = false;
+    bsp_nfc_mode_t nfc_target = BSP_NFC_MODE_CARD1;
+    TickType_t nfc_start = 0;
 
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(20));
+        bool pressed = bsp_power_boot_is_pressed();
 
-        if (bsp_power_boot_is_pressed()) {
-            hold_ms += 50;
+        if (pressed) {
+            hold_ms += 20;
             if (hold_ms >= 2500) {
                 ESP_LOGW(TAG, "BOOT held 2.5s -> force reboot!");
+                bsp_haptic_play_async(HAP_IMPACT);
+                bsp_display_set_brightness(0);
                 bsp_audio_set_monitor_enabled(false);
                 bsp_imu_set_polling(false);
-                vTaskDelay(pdMS_TO_TICKS(50));
+                /* Wait briefly for BOOT release so GPIO0=LOW doesn't stall ROM boot */
+                for (int w = 0; w < 50 && bsp_power_boot_is_pressed(); w++) {
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                }
+                vTaskDelay(pdMS_TO_TICKS(40));
                 esp_restart();
             }
         } else {
+            if (prev_pressed && hold_ms >= 20 && hold_ms < 2500) {
+                click_cnt++;
+                click_wait_ms = 0;
+                if (click_cnt >= 2) {
+                    click_cnt = 0;
+                    bsp_nfc_status_t nfc = {0};
+                    bsp_nfc_get_status(&nfc);
+                    bsp_nfc_mode_t next = (nfc.mode == BSP_NFC_MODE_CARD1)
+                                          ? BSP_NFC_MODE_CARD2 : BSP_NFC_MODE_CARD1;
+                    if (!nfc_pending && bsp_nfc_set_mode(next) == ESP_OK) {
+                        nfc_target = next;
+                        nfc_start = xTaskGetTickCount();
+                        nfc_pending = true;
+                        ESP_LOGI(TAG, "BOOT double-click -> NFC switch requested");
+                    } else {
+                        bsp_haptic_play_async(HAP_ERROR);
+                    }
+                }
+            }
             hold_ms = 0;
-        }
-
-        uint32_t cnt = bsp_power_boot_get_press_count();
-        if (cnt != last_boot_cnt) {
-            last_boot_cnt = cnt;
-            if (hw_diag_ui_get_page() != 0) {
-                ESP_LOGI(TAG, "BOOT pressed -> force exit to Home (Page 0)");
-                bsp_audio_set_monitor_enabled(false);
-                bsp_imu_set_polling(false);
-                if (bsp_display_lock(300)) {
-                    hw_diag_ui_goto_page(0);
-                    bsp_display_unlock();
+            if (click_cnt == 1) {
+                click_wait_ms += 20;
+                if (click_wait_ms >= 340) {
+                    click_cnt = 0;
+                    app_ui_request_home();
+                    ESP_LOGI(TAG, "BOOT single-click -> home");
                 }
             }
         }
+        if (nfc_pending) {
+            bsp_nfc_status_t status = {0};
+            bsp_nfc_get_status(&status);
+            if (status.mode == nfc_target) {
+                nfc_pending = false;
+                bsp_haptic_play_async(nfc_target == BSP_NFC_MODE_CARD1
+                                      ? HAP_CONFIRM : BSP_HAPTIC_DOUBLE);
+                app_ui_request_wallet();
+                ESP_LOGI(TAG, "BOOT NFC switch confirmed");
+            } else if ((xTaskGetTickCount() - nfc_start) >= pdMS_TO_TICKS(3000)) {
+                nfc_pending = false;
+                bsp_haptic_play_async(HAP_ERROR);
+                ESP_LOGW(TAG, "BOOT NFC switch timed out");
+            }
+        }
+        prev_pressed = pressed;
     }
 }

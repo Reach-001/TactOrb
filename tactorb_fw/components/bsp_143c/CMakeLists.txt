@@ -9,6 +9,7 @@ idf_component_register(
         "src/bsp_ioexp.c"
         "src/bsp_nfc.c"
         "src/bsp_haptic.c"
+        "src/bsp_wifi_time.c"
     INCLUDE_DIRS "include"
     REQUIRES
         esp_driver_gpio
@@ -19,6 +20,10 @@ idf_component_register(
         esp_adc
         esp_timer
         esp_wifi
+        esp_netif
+        esp_event
+        esp_http_server
+        lwip
         nvs_flash
         lvgl
         esp_codec_dev

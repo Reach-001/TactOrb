@@ -21,6 +21,8 @@ static const char *TAG = "bsp_haptic";
 #define REG_SYSST           0x01
 #define REG_SYSINT          0x02
 #define REG_SYSINTM         0x03
+#define REG_SYSST2          0x04
+#define REG_SYSER           0x05
 #define REG_PLAYCFG1        0x06
 #define REG_PLAYCFG2        0x07
 #define REG_PLAYCFG3        0x08
@@ -78,17 +80,16 @@ static const char *TAG = "bsp_haptic";
 
 #define AW86927_CHIPID      0x9270
 #define AW86938_CHIPID      0x9380
-/* Fault policy: a persistent short must not spin reset+reinit forever.
- * Lock out after 3 consecutive failed recoveries, or 10 faults total. */
-#define HAP_FAULT_MAX_CONSEC 3
-#define HAP_FAULT_MAX_TOTAL  10
+#define AW_FAULT_MASK 0xA6U
 #define AW86927_RAM_BASE    0x0800
 #define AW86927_SR_HZ       24000.0f
+#define HAP_RECHECK ((bsp_haptic_effect_t)0x7F)
+#define HAP_WAKE ((bsp_haptic_effect_t)0x7E)
+static const uint32_t retry_ms[] = { 3000, 10000, 30000 };
 
 /* PLAYCFG1 BST_VOUT = 3500mV + code * 62.5mV (capped at 6.5V for 9R iPhone 16P LRA safety) */
 static const uint8_t s_rail_code[] = {
-    [BSP_HAPTIC_RAIL_5V0] = 0x18, /* 5000 mV */
-    [BSP_HAPTIC_RAIL_5V5] = 0x20, /* 5500 mV */
+    /* AW86927 V1.2 PLAYCFG1 reserves all boost codes below 0x28. */
     [BSP_HAPTIC_RAIL_6V0] = 0x28, /* 6000 mV */
     [BSP_HAPTIC_RAIL_6V5] = 0x30, /* 6500 mV */
 };
@@ -115,12 +116,19 @@ static bsp_haptic_status_t s_st = {
     .status_msg = "Not initialized",
 };
 
-/* Consecutive failed fault recoveries (reset on a successful one) */
-static uint32_t s_consec_fault_fails = 0;
-
 /* F0 calibration state. s_f0_busy is checked by the playback worker so a
  * CLICK cannot start mid-detection and corrupt the BEMF readback. */
 static volatile bool s_f0_busy = false;
+static bool s_playing;
+
+static bool reserve_calibration(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool allowed = s_st.ready && !s_st.fault_locked && !s_playing && !s_f0_busy;
+    if (allowed) s_f0_busy = true;
+    portEXIT_CRITICAL(&s_lock);
+    return allowed;
+}
 
 #define HAP_NVS_NS  "hap_cal"
 #define HAP_NVS_KEY_F0 "f0_hz"
@@ -159,12 +167,22 @@ static uint8_t s_wave_buf[1024];
 static esp_err_t aw_write(uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = { reg, val };
-    return i2c_master_transmit(s_dev, buf, sizeof(buf), 50);
+    esp_err_t err = i2c_master_transmit(s_dev, buf, sizeof(buf), 60);
+    if (err != ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+        err = i2c_master_transmit(s_dev, buf, sizeof(buf), 60);
+    }
+    return err;
 }
 
 static esp_err_t aw_read(uint8_t reg, uint8_t *val)
 {
-    return i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 50);
+    esp_err_t err = i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 60);
+    if (err != ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+        err = i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 60);
+    }
+    return err;
 }
 
 static esp_err_t aw_update_bits(uint8_t reg, uint8_t mask, uint8_t val)
@@ -223,6 +241,37 @@ static esp_err_t aw_force_standby(void)
     return aw_wait_standby(40);
 }
 
+/* SYSINT is read-to-clear. Preserve the first fault and never issue GO
+ * after a failed status read or a failed configuration transaction. */
+static void aw_lock(const char *reason)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_st.fault_locked = true;
+    s_st.ready = false;
+    snprintf(s_st.status_msg, sizeof(s_st.status_msg), "%s", reason);
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGE(TAG, "%s", reason);
+    /* Wake the worker if the calibration task reported the fault. */
+    if (s_cmd_q && s_f0_busy) {
+        bsp_haptic_effect_t wake = HAP_WAKE;
+        xQueueOverwrite(s_cmd_q, &wake);
+    }
+}
+
+static esp_err_t aw_checked_int(uint8_t *flags)
+{
+    esp_err_t err = aw_read(REG_SYSINT, flags);
+    if (err != ESP_OK) return err;
+    if (*flags & AW_FAULT_MASK) {
+        portENTER_CRITICAL(&s_lock);
+        s_st.last_sysint = *flags;
+        portEXIT_CRITICAL(&s_lock);
+        ESP_LOGW(TAG, "AW86927 SYSINT=0x%02X", *flags);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t aw_hw_configure(void)
 {
     uint8_t ef[4] = {0}, ana20 = 0;
@@ -273,29 +322,53 @@ static esp_err_t aw_hw_configure(void)
     ESP_RETURN_ON_ERROR(aw_write(REG_PWMCFG3, 0xBF), TAG, "PWMCFG3");
     ESP_RETURN_ON_ERROR(aw_write(REG_PWMCFG4, 0x32), TAG, "PWMCFG4");
 
-    /* Measure LRA resistance via internal ADC (DET_SEQ0 = RL = 3<<3 = 0x18) */
-    aw_update_bits(REG_SYSCTRL3, 0x04, 0x04);
-    vTaskDelay(pdMS_TO_TICKS(1));
-    aw_update_bits(REG_DETCFG2, 0x78, 0x18);
-    aw_update_bits(REG_DETCFG1, 0x03, 0x01);
-    vTaskDelay(pdMS_TO_TICKS(4));
-    aw_update_bits(REG_DETCFG1, 0x03, 0x00);
-    uint8_t r1 = 0, r2 = 0;
-    aw_read(REG_DETRD1, &r1);
-    aw_read(REG_DETRD2, &r2);
-    aw_update_bits(REG_SYSCTRL3, 0x04, 0x00);
-    uint16_t rl_code = (uint16_t)(((uint16_t)(r1 & 0x03) << 8) | r2);
-    ESP_LOGI(TAG, "AW LRA RL raw=%u (0x%02X %02X)", (unsigned)rl_code, r1, r2);
+    /* AW86927 V1.2, LRA Resistance Detect: gain 20 for 2..30 ohms.
+     * Leave RAMINIT and restore D2S_GAIN before sampling AVG_DATA. */
+    uint8_t saved = 0, r1 = 0, r2 = 0;
+    ESP_RETURN_ON_ERROR(aw_read(REG_DETCFG2, &saved), TAG, "DET saved");
+    ESP_RETURN_ON_ERROR(aw_update_bits(REG_SYSCTRL3, 0x04, 0x04), TAG, "DET RAMINIT");
+    vTaskDelay(pdMS_TO_TICKS(2));
+    ESP_RETURN_ON_ERROR(aw_update_bits(REG_DETCFG2, 0x7F, 0x1E), TAG, "DET RL");
+    ESP_RETURN_ON_ERROR(aw_update_bits(REG_DETCFG1, 0x03, 0x01), TAG, "DET GO");
+    vTaskDelay(pdMS_TO_TICKS(5));
+    ESP_RETURN_ON_ERROR(aw_update_bits(REG_DETCFG1, 0x03, 0), TAG, "DET stop");
+    ESP_RETURN_ON_ERROR(aw_update_bits(REG_SYSCTRL3, 0x04, 0), TAG, "DET exit");
+    ESP_RETURN_ON_ERROR(aw_update_bits(REG_DETCFG2, 0x07, saved & 7), TAG, "DET restore");
+    ESP_RETURN_ON_ERROR(aw_read(REG_DETRD1, &r1), TAG, "RL high");
+    ESP_RETURN_ON_ERROR(aw_read(REG_DETRD2, &r2), TAG, "RL low");
+    uint16_t rl_code = ((uint16_t)(r1 & 3) << 8) | r2;
+    ESP_LOGI(TAG, "LRA RL raw=%u (gain 20, %u mOhm)", rl_code, (unsigned)rl_code * 608000U / 20480U);
 
-    /* Safe default boost voltage (6.0V), RAM mode, VBAT SW mode */
+    portENTER_CRITICAL(&s_lock);
+    s_st.rl_mohm = (uint32_t)rl_code * 608000U / 20480U;
+    portEXIT_CRITICAL(&s_lock);
+    /* Board-specific plausibility window around the fitted 9 ohm LRA. */
+    if (s_st.rl_mohm < 6000 || s_st.rl_mohm > 12000) {
+        aw_lock("RL outside 6-12 ohm");
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    /* Safe default boost voltage (6.0V), AUTO_BST=1 (boost activates only on GO), RAM mode, VBAT SW mode */
+    ESP_RETURN_ON_ERROR(aw_update_bits(REG_PLAYCFG3, 0x13, 0x10), TAG, "PLAYCFG3");
     ESP_RETURN_ON_ERROR(aw_write(REG_PLAYCFG1, (uint8_t)(0x80 | s_rail_code[BSP_HAPTIC_RAIL_6V0])), TAG, "PLAYCFG1");
-    ESP_RETURN_ON_ERROR(aw_update_bits(REG_PLAYCFG3, 0x13, 0x00), TAG, "PLAYCFG3");
     ESP_RETURN_ON_ERROR(aw_update_bits(REG_VBATCTRL, 0x40, 0x00), TAG, "VBATCTRL");
 
-    /* Clear any boot SYSINT flags */
+    /* Clear any transient power-on SYSINT latch, then verify live SYSST & SYSINT are clean */
+    uint8_t boot_int = 0, sysst = 0, sysst2 = 0;
+    ESP_RETURN_ON_ERROR(aw_read(REG_SYSINT, &boot_int), TAG, "clear boot SYSINT");
+    vTaskDelay(pdMS_TO_TICKS(2));
+    ESP_RETURN_ON_ERROR(aw_read(REG_SYSST, &sysst), TAG, "read SYSST");
+    ESP_RETURN_ON_ERROR(aw_read(REG_SYSST2, &sysst2), TAG, "read SYSST2");
+    ESP_LOGI(TAG, "AW health: SYSST=0x%02X SYSST2=0x%02X boot_INT=0x%02X", sysst, sysst2, boot_int);
+    if (sysst & AW_FAULT_MASK) {
+        portENTER_CRITICAL(&s_lock);
+        s_st.last_sysint = sysst;
+        portEXIT_CRITICAL(&s_lock);
+        ESP_LOGW(TAG, "AW86927 live fault SYSST=0x%02X", sysst);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     uint8_t dummy = 0;
-    aw_read(REG_SYSINT, &dummy);
-    return ESP_OK;
+    return aw_checked_int(&dummy);
 }
 
 /* Forward: defined below; the library uploader synthesizes each wave. */
@@ -312,6 +385,7 @@ static size_t synth_waveform(bsp_haptic_effect_t eff, uint16_t freq_hz,
 static const bsp_haptic_effect_t s_lib_effects[HAP_LIB_WAVES] = {
     BSP_HAPTIC_CLICK, BSP_HAPTIC_TICK, BSP_HAPTIC_THUMP, BSP_HAPTIC_BUZZ,
 };
+static uint32_t s_wave_ms[HAP_LIB_WAVES];
 static volatile bool s_lib_dirty = true; /* rebuild library before next play */
 
 static uint8_t hap_wave_id(bsp_haptic_effect_t eff)
@@ -335,6 +409,7 @@ static esp_err_t aw_upload_waveform_library(uint16_t freq_hz)
         uint32_t dur_ms = 0;
         len[i] = synth_waveform(s_lib_effects[i], freq_hz, &loop_inf, &dur_ms);
         if (len[i] == 0) return ESP_ERR_INVALID_ARG;
+        s_wave_ms[i] = dur_ms;
     }
     uint16_t addr = (uint16_t)(AW86927_RAM_BASE + 1 + HAP_LIB_WAVES * 4);
     uint16_t start[HAP_LIB_WAVES], end[HAP_LIB_WAVES];
@@ -344,7 +419,7 @@ static esp_err_t aw_upload_waveform_library(uint16_t freq_hz)
         addr = (uint16_t)(end[i] + 1);
     }
 
-    aw_force_standby();
+    ESP_RETURN_ON_ERROR(aw_force_standby(), TAG, "RAM standby");
 
     /* Enable SRAM init */
     ESP_RETURN_ON_ERROR(aw_update_bits(REG_SYSCTRL3, 0x04, 0x04), TAG, "RAMINIT ON");
@@ -417,7 +492,7 @@ static size_t synth_waveform(bsp_haptic_effect_t eff, uint16_t freq_hz, bool *ou
             if (iv < -125) iv = -125;
             s_wave_buf[i] = (uint8_t)(int8_t)iv;
         }
-        *out_dur_ms = (uint32_t)((n * 1000) / 24000) + 12;
+        *out_dur_ms = (uint32_t)((n * 1000) / 24000) + 10;
     } else if (eff == BSP_HAPTIC_TICK) {
         /* Ultra-short mechanical rotary crown detent: 1.0 cycle shaped sine */
         n = (size_t)(spc * 1.0f);
@@ -429,7 +504,7 @@ static size_t synth_waveform(bsp_haptic_effect_t eff, uint16_t freq_hz, bool *ou
             int iv = (int)lroundf(88.0f * env * sinf(ph));
             s_wave_buf[i] = (uint8_t)(int8_t)iv;
         }
-        *out_dur_ms = (uint32_t)((n * 1000) / 24000) + 10;
+        *out_dur_ms = (uint32_t)((n * 1000) / 24000) + 8;
     } else if (eff == BSP_HAPTIC_THUMP) {
         /* 2.5 cycles damped impact */
         n = (size_t)(spc * 2.5f);
@@ -441,7 +516,7 @@ static size_t synth_waveform(bsp_haptic_effect_t eff, uint16_t freq_hz, bool *ou
             int iv = (int)lroundf(120.0f * env * sinf(ph));
             s_wave_buf[i] = (uint8_t)(int8_t)iv;
         }
-        *out_dur_ms = (uint32_t)((n * 1000) / 24000) + 15;
+        *out_dur_ms = (uint32_t)((n * 1000) / 24000) + 12;
     } else {
         /* BSP_HAPTIC_BUZZ: 1 seamless pure sine cycle played in infinite loop for 250ms */
         n = (size_t)lroundf(spc);
@@ -449,7 +524,6 @@ static size_t synth_waveform(bsp_haptic_effect_t eff, uint16_t freq_hz, bool *ou
         if (n > sizeof(s_wave_buf)) n = sizeof(s_wave_buf);
         for (size_t i = 0; i < n; i++) {
             float ph = 2.0f * (float)M_PI * (float)i / (float)n;
-            /* Conservative 82% peak amplitude for continuous 250ms resonance sweep on 9R LRA */
             int iv = (int)lroundf(95.0f * sinf(ph));
             s_wave_buf[i] = (uint8_t)(int8_t)iv;
         }
@@ -461,22 +535,22 @@ static size_t synth_waveform(bsp_haptic_effect_t eff, uint16_t freq_hz, bool *ou
 
 static esp_err_t aw_clear_fault_and_recover(void)
 {
-    uint8_t sysint = 0, sysst = 0;
-    aw_read(REG_SYSINT, &sysint);
-    aw_read(REG_SYSST, &sysst);
-    ESP_LOGW(TAG, "Clearing AW86927 fault (SYSINT=0x%02X SYSST=0x%02X) via reset+reinit",
-             sysint, sysst);
+    ESP_LOGW(TAG, "Recovering AW86927, original SYSINT=0x%02X", s_st.last_sysint);
 
     /* Hard shutdown via AW_RSTN (25ms allows VREG/PVDD discharge to clear analog OCD latch),
      * followed by software reset + full re-configure */
     if (bsp_ioexp_is_ready()) {
-        bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, false);
+        ESP_RETURN_ON_ERROR(bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, false), TAG, "AW_RSTN");
         vTaskDelay(pdMS_TO_TICKS(25));
-        bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, true);
+        ESP_RETURN_ON_ERROR(bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, true), TAG, "AW_RSTN");
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    aw_write(REG_RSTCFG, 0xAA);
+    ESP_RETURN_ON_ERROR(aw_write(REG_RSTCFG, 0xAA), TAG, "AW reset");
     vTaskDelay(pdMS_TO_TICKS(5));
+    uint8_t hi = 0, lo = 0;
+    ESP_RETURN_ON_ERROR(aw_read(REG_CHIPIDH, &hi), TAG, "recheck IDH");
+    ESP_RETURN_ON_ERROR(aw_read(REG_CHIPIDL, &lo), TAG, "recheck IDL");
+    if (((hi << 8) | lo) != s_st.chip_id) return ESP_ERR_INVALID_RESPONSE;
     esp_err_t err = aw_hw_configure();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "AW86927 re-configure failed after fault: %s", esp_err_to_name(err));
@@ -487,8 +561,7 @@ static esp_err_t aw_clear_fault_and_recover(void)
      * SYSINT within milliseconds if the short is still present. */
     vTaskDelay(pdMS_TO_TICKS(5));
     uint8_t check = 0;
-    if (aw_read(REG_SYSINT, &check) != ESP_OK) return ESP_ERR_INVALID_RESPONSE;
-    if (check & 0xA6) {
+    if (aw_checked_int(&check) != ESP_OK) {
         ESP_LOGE(TAG, "AW86927 fault persists after recovery (SYSINT=0x%02X)", check);
         return ESP_ERR_INVALID_RESPONSE;
     }
@@ -502,38 +575,54 @@ static esp_err_t aw_clear_fault_and_recover(void)
         ESP_LOGE(TAG, "AW86927 library reload failed after fault recovery");
         return ESP_ERR_INVALID_STATE;
     }
+    ESP_RETURN_ON_ERROR(aw_wait_standby(40), TAG, "recheck standby");
+    ESP_RETURN_ON_ERROR(aw_checked_int(&check), TAG, "recheck status");
+    uint8_t st = 0;
+    ESP_RETURN_ON_ERROR(aw_read(REG_SYSST, &st), TAG, "recheck SYSST");
+    if (st & AW_FAULT_MASK) return ESP_ERR_INVALID_RESPONSE;
+    portENTER_CRITICAL(&s_lock);
+    s_lib_dirty = s_st.freq_hz != freq;
+    portEXIT_CRITICAL(&s_lock);
     return ESP_OK;
 }
 
-/* Fault accounting: every real-fault event goes through here so a persistent
- * short cannot spin the reset+reinit loop forever. Returns true when the
- * chip is usable again, false when recovery failed or the driver is locked. */
-static bool aw_recover_from_fault(void)
+static void aw_recover_from_fault(uint8_t flags)
 {
     portENTER_CRITICAL(&s_lock);
     s_st.fault_count++;
-    uint32_t total = s_st.fault_count;
     portEXIT_CRITICAL(&s_lock);
+    const char *kind = (flags & 0x80) ? "SCP" :
+                       (flags & 0x04) ? "OCD" :
+                       (flags & 0x20) ? "UVL" :
+                       (flags & 0x02) ? "OT"  : "FLT";
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Fault %s (0x%02X): recheck", kind, (unsigned)flags);
+    aw_lock(msg);
+}
 
-    if (aw_clear_fault_and_recover() == ESP_OK) {
-        s_consec_fault_fails = 0;
-        ESP_LOGI(TAG, "AW86927 fault recovered (total faults=%lu)", (unsigned long)total);
-        return true;
+/* Only the playback worker touches hardware during recovery. No test pulse. */
+static bool recheck_driver(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_st.checking = true;
+    s_st.rl_mohm = 0;
+    snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Checking LRA...");
+    portEXIT_CRITICAL(&s_lock);
+    esp_err_t err = aw_clear_fault_and_recover();
+    xQueueReset(s_cmd_q); /* Never replay a tap pending at the time of a fault. */
+    portENTER_CRITICAL(&s_lock);
+    s_st.checking = false;
+    s_st.ready = err == ESP_OK;
+    s_st.fault_locked = !s_st.ready;
+    if (s_st.ready) {
+        s_st.last_sysint = 0;
+        snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Ready: %u mOhm", (unsigned)s_st.rl_mohm);
+    } else {
+        snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Check failed: %s", esp_err_to_name(err));
     }
-
-    s_consec_fault_fails++;
-    ESP_LOGE(TAG, "AW86927 recovery failed (%lu consecutive, %lu total)",
-             (unsigned long)s_consec_fault_fails, (unsigned long)total);
-    if (s_consec_fault_fails >= HAP_FAULT_MAX_CONSEC || total >= HAP_FAULT_MAX_TOTAL) {
-        portENTER_CRITICAL(&s_lock);
-        s_st.fault_locked = true;
-        snprintf(s_st.status_msg, sizeof(s_st.status_msg),
-                 "HAPTIC FAULT LOCKOUT (%lu) - reboot to retry", (unsigned long)total);
-        portEXIT_CRITICAL(&s_lock);
-        ESP_LOGE(TAG, "AW86927 locked out after %lu faults; playback disabled until reboot",
-                 (unsigned long)total);
-    }
-    return false;
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGI(TAG, "Recheck %s RL=%u mOhm", esp_err_to_name(err), (unsigned)s_st.rl_mohm);
+    return err == ESP_OK;
 }
 
 /* ================= F0 auto-calibration (chip-native BEMF) ================
@@ -561,7 +650,7 @@ static esp_err_t aw_f0_detect_once(uint16_t preset_hz, uint16_t *out_f0_hz,
     if (preset_hz < 120) preset_hz = 120;
     if (preset_hz > 220) preset_hz = 220;
 
-    aw_force_standby();
+    ESP_RETURN_ON_ERROR(aw_force_standby(), TAG, "F0 standby");
 
     aw_f0_saved_regs_t sv = {0};
     uint8_t *regs[] = { &sv.playcfg1, &sv.playcfg3, &sv.contcfg1, &sv.contcfg2,
@@ -603,7 +692,8 @@ static esp_err_t aw_f0_detect_once(uint16_t preset_hz, uint16_t *out_f0_hz,
         if (err != ESP_OK) break;
 
         uint8_t dummy = 0;
-        aw_read(REG_SYSINT, &dummy);
+        err = aw_checked_int(&dummy);
+        if (err != ESP_OK) { aw_lock("F0 preflight failed"); break; }
         err = aw_write(REG_PLAYCFG4, 0x01); /* GO */
         if (err != ESP_OK) break;
 
@@ -617,7 +707,9 @@ static esp_err_t aw_f0_detect_once(uint16_t preset_hz, uint16_t *out_f0_hz,
             }
             vTaskDelay(pdMS_TO_TICKS(5));
         }
-        if (!done) { err = ESP_ERR_TIMEOUT; break; }
+        if (!done) { err = ESP_ERR_TIMEOUT; aw_lock("F0 timeout"); break; }
+        err = aw_checked_int(&dummy);
+        if (err != ESP_OK) { aw_lock("F0 status fault"); break; }
 
         uint8_t hi = 0, lo = 0, acc = 0;
         if (aw_read(REG_CONTRD14, &hi) != ESP_OK ||
@@ -664,8 +756,10 @@ static void aw_f0_calibrate_task(void *arg)
          * before driving the LRA for detection. The welcome task waits
          * for calibration to finish, so the two never overlap. */
         vTaskDelay(pdMS_TO_TICKS(600));
-        if (s_f0_busy) vTaskDelete(NULL);
-        s_f0_busy = true;
+        if (!reserve_calibration()) {
+            vTaskDelete(NULL);
+            return;
+        }
         portENTER_CRITICAL(&s_lock);
         s_st.f0_calibrating = true;
         snprintf(s_st.status_msg, sizeof(s_st.status_msg),
@@ -694,6 +788,14 @@ static void aw_f0_calibrate_task(void *arg)
             ESP_LOGI(TAG, "F0 detect #%d: %uHz", i + 1, (unsigned)f0);
         } else {
             ESP_LOGW(TAG, "F0 detect #%d failed", i + 1);
+        }
+        if (s_st.fault_locked) {
+            portENTER_CRITICAL(&s_lock);
+            s_st.f0_calibrating = false;
+            s_f0_busy = false;
+            portEXIT_CRITICAL(&s_lock);
+            vTaskDelete(NULL);
+            return;
         }
         vTaskDelay(pdMS_TO_TICKS(120)); /* let residual ringing settle */
     }
@@ -748,8 +850,7 @@ static void aw_f0_calibrate_task(void *arg)
 esp_err_t bsp_haptic_calibrate_f0_async(void)
 {
     if (!s_st.ready || !s_dev || s_st.fault_locked) return ESP_ERR_INVALID_STATE;
-    if (s_f0_busy) return ESP_ERR_INVALID_STATE;
-    s_f0_busy = true;
+    if (!reserve_calibration()) return ESP_ERR_INVALID_STATE;
     portENTER_CRITICAL(&s_lock);
     s_st.f0_calibrating = true;
     snprintf(s_st.status_msg, sizeof(s_st.status_msg),
@@ -767,74 +868,165 @@ esp_err_t bsp_haptic_calibrate_f0_async(void)
     return ESP_OK;
 }
 
-static void trigger_sram_play(uint8_t wave_id, bsp_haptic_rail_t rail, uint8_t gain_pct, bool loop_inf, uint32_t dur_ms)
+static bool trigger_sram_play(uint8_t wave_id, bsp_haptic_rail_t rail, uint8_t gain_pct, bool loop_inf, uint32_t dur_ms)
 {
-    uint8_t vout = (uint8_t)(0x80 | s_rail_code[rail]); /* BST_MODE=1 + VREFSET */
-
-    aw_write(REG_PLAYCFG1, vout);
-    aw_update_bits(REG_PLAYCFG3, 0x17, 0x10); /* RAM mode (0x00) + BRK=0 + AUTO_BST=1 */
-    aw_update_bits(REG_WAVCFG1, 0x7F, wave_id); /* WAVSEQ1 = preloaded wave */
-    aw_update_bits(REG_WAVCFG2, 0x7F, 0x00);    /* WAVSEQ2 = end */
-    aw_update_bits(REG_WAVCFG9, 0xF0, loop_inf ? 0xF0 : 0x00); /* 0xF0=infinite, 0x00=1x */
-
+    if (rail != BSP_HAPTIC_RAIL_6V0 && rail != BSP_HAPTIC_RAIL_6V5) return false;
     uint8_t gain_reg = (uint8_t)(((uint32_t)gain_pct * 0x80) / 100);
-    if (gain_reg < 0x18) gain_reg = 0x18;
-    if (gain_reg > 0x80) gain_reg = 0x80;
-    aw_write(REG_PLAYCFG2, gain_reg);
-
-    /* Clear SYSINT before firing */
-    uint8_t sysint = 0;
-    aw_read(REG_SYSINT, &sysint);
-
-    /* Fire! */
-    aw_write(REG_PLAYCFG4, 0x01); /* GO */
-
-    if (loop_inf) {
-        vTaskDelay(pdMS_TO_TICKS(dur_ms));
-        aw_force_standby();
-    } else {
-        vTaskDelay(pdMS_TO_TICKS(dur_ms));
-        aw_wait_standby(40);
+    if (!gain_pct || gain_pct > BSP_HAPTIC_GAIN_MAX) return false;
+    uint8_t flags = 0;
+    if (aw_wait_standby(60) != ESP_OK ||
+        aw_write(REG_PLAYCFG1, 0x80 | s_rail_code[rail]) != ESP_OK ||
+        aw_update_bits(REG_PLAYCFG3, 0x17, 0x10) != ESP_OK ||
+        aw_update_bits(REG_WAVCFG1, 0x7F, wave_id) != ESP_OK ||
+        aw_update_bits(REG_WAVCFG2, 0x7F, 0) != ESP_OK ||
+        aw_update_bits(REG_WAVCFG9, 0xF0, loop_inf ? 0xF0 : 0) != ESP_OK ||
+        aw_write(REG_PLAYCFG2, gain_reg) != ESP_OK) {
+        aw_lock("Playback setup failed");
+        return false;
     }
-
-    uint8_t sysst = 0, glb = 0;
-    aw_read(REG_SYSINT, &sysint);
-    aw_read(REG_SYSST, &sysst);
-    aw_read(REG_GLBRD5, &glb);
+    esp_err_t err = aw_checked_int(&flags);
+    if (err != ESP_OK) {
+        if (flags & AW_FAULT_MASK) aw_recover_from_fault(flags);
+        else aw_lock("Preflight I2C error");
+        return false;
+    }
+    if (aw_write(REG_PLAYCFG4, 0x01) != ESP_OK) {
+        if (bsp_ioexp_is_ready()) bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, false);
+        aw_lock("GO I2C error");
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(dur_ms));
+    esp_err_t stopped = loop_inf ? aw_force_standby() : aw_wait_standby(60);
+    flags = 0;
+    err = aw_checked_int(&flags);
+    if (stopped != ESP_OK || (err != ESP_OK && !(flags & AW_FAULT_MASK))) {
+        if (bsp_ioexp_is_ready()) bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, false);
+        aw_lock("Stop/status failed");
+        return false;
+    }
+    if (flags & AW_FAULT_MASK) {
+        uint8_t sysst = 0;
+        aw_read(REG_SYSST, &sysst);
+        ESP_LOGW(TAG, "Playback fault wave=%u gain_reg=%u rail=%d INT=0x%02X ST=0x%02X",
+                 wave_id, gain_reg, (int)rail, flags, sysst);
+        aw_recover_from_fault(flags);
+        return false;
+    }
     portENTER_CRITICAL(&s_lock);
-    s_st.last_sysint = sysint;
+    s_st.last_sysint = flags;
     portEXIT_CRITICAL(&s_lock);
+    return true;
+}
 
-    /* Real fault mask matches official Awinic aw8692x.c (BST_OVPM_OFF):
-     * SCP(0x80) | UVL(0x20) | OCD(0x04) | OT(0x02) = 0xA6.
-     * Transient BST_OVPI (0x40) on active brake / DOUBLE tap is normal BEMF kickback. */
-    if (sysint & 0xA6) {
-        ESP_LOGW(TAG, "AW86927 FAULT INT=0x%02X ST=0x%02X GLB=0x%02X (SCP=%d OVP=%d UVL=%d OCD=%d OT=%d)",
-                 sysint, sysst, glb, (sysint >> 7) & 1, (sysint >> 6) & 1,
-                 (sysint >> 5) & 1, (sysint >> 2) & 1, (sysint >> 1) & 1);
-        /* Immediately clear & reset chip so protection does not stay latched.
-         * Return value is now accounted: repeated failures lock the driver out. */
-        aw_recover_from_fault();
+/* A newer request cancels the remaining beats, never an active pulse.
+ * Peek leaves the latest request in the one-slot queue for the worker. */
+static bool wait_next_beat(uint32_t ms)
+{
+    bsp_haptic_effect_t pending;
+    return xQueuePeek(s_cmd_q, &pending, pdMS_TO_TICKS(ms)) != pdTRUE &&
+           !s_f0_busy && !s_st.fault_locked;
+}
+
+/* Minimum quiet gap between any two pulses so LRA mechanical ringing and
+ * back-EMF decay before the next drive cycle (prevents phase-additive OCD). */
+#define HAP_MIN_GAP_MS       26U
+#define HAP_TICK_COOLDOWN_MS 35U
+
+/* Gain is relative to the selected master level (default 65% strong Apple Taptic tiers).
+ * CLICK and THUMP run at 100% of master gain; TAP/TICK scale down cleanly for hierarchy. */
+static uint8_t effect_gain(bsp_haptic_effect_t effect, uint8_t master)
+{
+    unsigned weight;
+    switch (effect) {
+        case BSP_HAPTIC_TICK:    weight = 58;  break;
+        case BSP_HAPTIC_TAP:     weight = 72;  break;
+        case BSP_HAPTIC_CLICK:   weight = 100; break;
+        case BSP_HAPTIC_DOUBLE:  weight = 92;  break;
+        case BSP_HAPTIC_SUCCESS: weight = 65;  break;
+        case BSP_HAPTIC_ERROR:   weight = 85;  break;
+        case BSP_HAPTIC_THUMP:   weight = 100; break;
+        case BSP_HAPTIC_BUZZ:    weight = 80;  break;
+        default: return 0;
     }
+    uint32_t g = ((uint32_t)master * weight + 50U) / 100U;
+    if (g > BSP_HAPTIC_GAIN_MAX) g = BSP_HAPTIC_GAIN_MAX;
+    return (uint8_t)g;
 }
 
 static void haptic_worker_task(void *arg)
 {
     (void)arg;
     bsp_haptic_effect_t eff;
+    bool imu_blanked = false;
+    TickType_t last_tick = 0;
+    bool have_tick = false;
+    TickType_t last_pulse_end = 0;
+    bool have_pulse = false;
+    size_t retry = 0;
 
     while (1) {
-        if (xQueueReceive(s_cmd_q, &eff, portMAX_DELAY) != pdTRUE) {
+        /* All exits, including a failed upload or pulse, return here. */
+        portENTER_CRITICAL(&s_lock);
+        s_playing = false;
+        bool paused = s_st.fault_locked;
+        portEXIT_CRITICAL(&s_lock);
+        if (paused) {
+            if (imu_blanked) {
+                vTaskDelay(pdMS_TO_TICKS(60));
+                bsp_imu_set_vibration_blanking(false);
+                imu_blanked = false;
+            }
+            if (s_f0_busy) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            TickType_t delay = portMAX_DELAY;
+            if (retry < sizeof(retry_ms) / sizeof(retry_ms[0])) {
+                delay = pdMS_TO_TICKS(retry_ms[retry]);
+            }
+            bool manual = xQueueReceive(s_cmd_q, &eff, delay) == pdTRUE;
+            if (manual && eff != HAP_RECHECK) continue;
+            if (recheck_driver()) retry = 0;
+            else if (!manual) retry++;
             continue;
         }
-        if (!s_dev || !s_st.ready) continue;
+        TickType_t wait = imu_blanked ? pdMS_TO_TICKS(60) : portMAX_DELAY;
+        if (xQueueReceive(s_cmd_q, &eff, wait) != pdTRUE) {
+            /* 60ms quiet after last vibration: safe to re-enable IMU ZUPT */
+            if (imu_blanked) {
+                bsp_imu_set_vibration_blanking(false);
+                imu_blanked = false;
+            }
+            continue;
+        }
+        if (eff == HAP_WAKE || eff == HAP_RECHECK || !s_dev || !s_st.ready) continue;
         if (s_f0_busy) continue; /* F0 detection owns the chip; drop the tap */
         if (s_st.fault_locked) continue; /* locked out after repeated faults */
+
+        /* Drop excess wheel/slider detents, never defer them past release. */
+        if (eff == BSP_HAPTIC_TICK && have_tick &&
+            xTaskGetTickCount() - last_tick < pdMS_TO_TICKS(HAP_TICK_COOLDOWN_MS)) continue;
+
+        /* Enforce global minimum quiet window after any previous pulse so
+         * residual LRA BEMF settles before re-energizing the H-bridge. */
+        if (have_pulse) {
+            TickType_t elapsed = xTaskGetTickCount() - last_pulse_end;
+            TickType_t min_gap = pdMS_TO_TICKS(HAP_MIN_GAP_MS);
+            if (elapsed < min_gap) {
+                vTaskDelay(min_gap - elapsed);
+                if (s_f0_busy || s_st.fault_locked) continue;
+            }
+        }
 
         uint16_t freq;
         uint8_t gain;
         bsp_haptic_rail_t rail;
         portENTER_CRITICAL(&s_lock);
+        if (s_f0_busy || s_st.fault_locked) {
+            portEXIT_CRITICAL(&s_lock);
+            continue;
+        }
+        s_playing = true;
         freq = s_st.freq_hz;
         gain = s_st.gain_pct;
         rail = s_st.rail;
@@ -847,49 +1039,72 @@ static void haptic_worker_task(void *arg)
                 ESP_LOGW(TAG, "Waveform library rebuild failed, tap dropped");
                 continue;
             }
-            s_lib_dirty = false;
-        }
-
-        bool loop_inf = false;
-        uint32_t dur_ms = 20;
-        synth_waveform(eff, freq, &loop_inf, &dur_ms); /* timing only; samples already in SRAM */
-
-        /* Blank IMU ZUPT calibration during motor vibration */
-        bsp_imu_set_vibration_blanking(true);
-
-        /* Clear any residual latched fault before playing */
-        uint8_t pre_int = 0;
-        bool skip_play = false;
-        if (aw_read(REG_SYSINT, &pre_int) == ESP_OK && (pre_int & 0xA6)) {
-            skip_play = !aw_recover_from_fault(); /* still faulted / locked out */
-        }
-
-        if (!skip_play) {
-            trigger_sram_play(hap_wave_id(eff), rail, gain, loop_inf, dur_ms);
-            if (eff == BSP_HAPTIC_DOUBLE) {
-                vTaskDelay(pdMS_TO_TICKS(55));
-                trigger_sram_play(hap_wave_id(eff), rail, gain, false, dur_ms);
-            }
-
             portENTER_CRITICAL(&s_lock);
-            s_st.play_count++;
-            snprintf(s_st.status_msg, sizeof(s_st.status_msg),
-                     "Played #%lu (%uHz, INT:%02X)",
-                     (unsigned long)s_st.play_count, (unsigned)freq, s_st.last_sysint);
+            s_lib_dirty = s_st.freq_hz != freq;
             portEXIT_CRITICAL(&s_lock);
-            ESP_LOGI(TAG, "LRA play eff=%d freq=%uHz gain=%u%% rail=%d INT=0x%02X",
-                     (int)eff, (unsigned)freq, (unsigned)gain, (int)rail, s_st.last_sysint);
         }
 
-        /* Allow mechanical ringing to settle before re-enabling IMU ZUPT */
-        vTaskDelay(pdMS_TO_TICKS(60));
-        bsp_imu_set_vibration_blanking(false);
+        /* Semantic effects map onto the preloaded base waves. */
+        bsp_haptic_effect_t base = eff;
+        if (eff == BSP_HAPTIC_TAP || eff == BSP_HAPTIC_ERROR || eff == BSP_HAPTIC_SUCCESS)
+            base = BSP_HAPTIC_TICK;
+        uint8_t play_gain = effect_gain(eff, gain);
+        if (!play_gain) continue;
+        const bool loop_inf = base == BSP_HAPTIC_BUZZ;
+        const uint32_t tick_ms = s_wave_ms[hap_wave_id(BSP_HAPTIC_TICK) - 1];
+        const uint32_t dur_ms = s_wave_ms[hap_wave_id(base) - 1];
+
+        /* Blank IMU ZUPT calibration during motor vibration (kept active until
+         * 60ms of quiet via queue timeout, so rapid wheel ticks never stall!) */
+        if (!imu_blanked) {
+            bsp_imu_set_vibration_blanking(true);
+            imu_blanked = true;
+        }
+
+        bool skip_play = false;
+        if (!trigger_sram_play(hap_wave_id(base), rail, play_gain, loop_inf, dur_ms)) continue;
+        last_pulse_end = xTaskGetTickCount();
+        have_pulse = true;
+        if (eff == BSP_HAPTIC_TICK) {
+            last_tick = last_pulse_end;
+            have_tick = true;
+        }
+        if (eff == BSP_HAPTIC_DOUBLE && wait_next_beat(70)) {
+            if (!trigger_sram_play(hap_wave_id(base), rail, play_gain, false, dur_ms)) continue;
+            last_pulse_end = xTaskGetTickCount();
+        } else if (eff == BSP_HAPTIC_SUCCESS && wait_next_beat(75)) {
+            uint8_t finish = effect_gain(BSP_HAPTIC_CLICK, gain);
+            if (!trigger_sram_play(hap_wave_id(BSP_HAPTIC_CLICK), rail, finish, false,
+                                   s_wave_ms[hap_wave_id(BSP_HAPTIC_CLICK) - 1])) continue;
+            last_pulse_end = xTaskGetTickCount();
+        } else if (eff == BSP_HAPTIC_ERROR) {
+            static const unsigned err_weights[2] = { 65, 45 };
+            for (int k = 0; k < 2; k++) {
+                if (!wait_next_beat(60)) break;
+                uint8_t tail = (uint8_t)((gain * err_weights[k] + 50U) / 100U);
+                if (!tail || !trigger_sram_play(hap_wave_id(BSP_HAPTIC_TICK), rail, tail, false, tick_ms)) {
+                    skip_play = true;
+                    break;
+                }
+                last_pulse_end = xTaskGetTickCount();
+            }
+        }
+
+        if (skip_play) continue;
+        portENTER_CRITICAL(&s_lock);
+        s_st.play_count++;
+        snprintf(s_st.status_msg, sizeof(s_st.status_msg),
+                 "Played #%lu (%uHz, INT:%02X)",
+                 (unsigned long)s_st.play_count, (unsigned)freq, s_st.last_sysint);
+        portEXIT_CRITICAL(&s_lock);
+        ESP_LOGI(TAG, "LRA play eff=%d freq=%uHz gain=%u%% rail=%d INT=0x%02X",
+                 (int)eff, (unsigned)freq, (unsigned)play_gain, (int)rail, s_st.last_sysint);
     }
 }
 
 esp_err_t bsp_haptic_init(void)
 {
-    if (s_st.ready) return ESP_OK;
+    if (s_cmd_q) return ESP_OK;
 
     i2c_master_bus_handle_t bus = bsp_i2c_get_bus();
     ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_STATE, TAG, "I2C bus not ready");
@@ -897,9 +1112,9 @@ esp_err_t bsp_haptic_init(void)
     /* Wake AW86927 via PI4IOE5V6408 P4 (AW_RSTN = 1).
      * Hardware note: R1 (0R to P4) and R2 (0R to 3.3V) must NOT both be populated. */
     if (bsp_ioexp_is_ready()) {
-        bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, false);
+        ESP_RETURN_ON_ERROR(bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, false), TAG, "AW_RSTN");
         vTaskDelay(pdMS_TO_TICKS(2));
-        bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, true);
+        ESP_RETURN_ON_ERROR(bsp_ioexp_set_pin(IOEXP_PIN_AW_RSTN, true), TAG, "AW_RSTN");
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
@@ -919,7 +1134,7 @@ esp_err_t bsp_haptic_init(void)
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(bus, &cfg, &s_dev), TAG, "add dev");
 
     /* Software reset (0x00 = 0xAA) and wait 4ms */
-    aw_write(REG_RSTCFG, 0xAA);
+    ESP_RETURN_ON_ERROR(aw_write(REG_RSTCFG, 0xAA), TAG, "AW reset");
     vTaskDelay(pdMS_TO_TICKS(5));
 
     uint8_t id_h = 0, id_l = 0;
@@ -939,21 +1154,13 @@ esp_err_t bsp_haptic_init(void)
     }
     ESP_LOGI(TAG, "AW86927 detected @ 0x%02X (CHIPID=0x%04X)", BSP_I2C_ADDR_AW86927, chip_id);
 
-    esp_err_t err = aw_hw_configure();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "AW86927 init failed: %s", esp_err_to_name(err));
-        return err;
-    }
-
-    /* Restore the last measured F0 (if any) before the worker starts,
-     * so the first CLICK already drives at resonance. */
+    s_st.chip_id = chip_id;
     hap_f0_load_nvs();
-
-    /* Preload the waveform library so every tap is just WAVSEQ + GO.
-     * If this fails, the worker retries on the first tap (s_lib_dirty). */
-    if (aw_upload_waveform_library(s_st.freq_hz) != ESP_OK) {
-        ESP_LOGW(TAG, "Waveform library upload failed at init; will retry on first tap");
-        s_lib_dirty = true;
+    esp_err_t err = aw_hw_configure();
+    if (err == ESP_OK) err = aw_upload_waveform_library(s_st.freq_hz);
+    if (err != ESP_OK) {
+        if (!s_st.fault_locked) aw_lock("AW setup failed");
+        ESP_LOGW(TAG, "LRA paused at boot, scheduling recheck");
     } else {
         s_lib_dirty = false;
     }
@@ -962,14 +1169,13 @@ esp_err_t bsp_haptic_init(void)
     ESP_RETURN_ON_FALSE(s_cmd_q != NULL, ESP_ERR_NO_MEM, TAG, "haptic queue");
 
     BaseType_t ok = xTaskCreatePinnedToCore(haptic_worker_task, "haptic_task",
-                                            3072, NULL, 4, NULL, 0);
+                                            3072, NULL, 6, NULL, 0);
     ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "haptic task");
 
+    if (err != ESP_OK) return ESP_OK; /* Worker stays alive to retest. */
     portENTER_CRITICAL(&s_lock);
     s_st.ready = true;
-    s_st.chip_id = chip_id;
-    snprintf(s_st.status_msg, sizeof(s_st.status_msg),
-             "AW86927 OK (ID:%04X) 9R LRA Ready", chip_id);
+    snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Ready: %u mOhm", (unsigned)s_st.rl_mohm);
     portEXIT_CRITICAL(&s_lock);
 
     /* No startup CLICK here: the first haptic is part of the coordinated
@@ -988,13 +1194,26 @@ esp_err_t bsp_haptic_init(void)
 
 bool bsp_haptic_is_ready(void)
 {
-    return s_st.ready;
+    portENTER_CRITICAL(&s_lock);
+    bool ready = s_st.ready && !s_st.fault_locked;
+    portEXIT_CRITICAL(&s_lock);
+    return ready;
+}
+
+esp_err_t bsp_haptic_recheck_async(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool allowed = s_st.fault_locked && !s_st.checking && !s_f0_busy;
+    portEXIT_CRITICAL(&s_lock);
+    if (!allowed || !s_cmd_q) return ESP_ERR_INVALID_STATE;
+    bsp_haptic_effect_t cmd = HAP_RECHECK;
+    return xQueueOverwrite(s_cmd_q, &cmd) == pdPASS ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t bsp_haptic_play_async(bsp_haptic_effect_t effect)
 {
     if (!s_st.ready || !s_cmd_q) return ESP_ERR_INVALID_STATE;
-    if (s_st.fault_locked) return ESP_ERR_INVALID_STATE; /* locked out: reboot to retry */
+    if (s_st.fault_locked) return ESP_ERR_INVALID_STATE;
     if (s_f0_busy) return ESP_ERR_INVALID_STATE; /* calibration owns the chip */
     xQueueOverwrite(s_cmd_q, &effect); /* Always play latest user tap without backlog */
     return ESP_OK;
@@ -1012,8 +1231,8 @@ void bsp_haptic_set_freq(uint16_t freq_hz)
 
 void bsp_haptic_set_gain(uint8_t gain_pct)
 {
-    if (gain_pct < 20) gain_pct = 20;
-    if (gain_pct > 100) gain_pct = 100;
+    if (gain_pct < BSP_HAPTIC_GAIN_MIN) gain_pct = BSP_HAPTIC_GAIN_MIN;
+    if (gain_pct > BSP_HAPTIC_GAIN_MAX) gain_pct = BSP_HAPTIC_GAIN_MAX;
     portENTER_CRITICAL(&s_lock);
     s_st.gain_pct = gain_pct;
     portEXIT_CRITICAL(&s_lock);
@@ -1021,7 +1240,7 @@ void bsp_haptic_set_gain(uint8_t gain_pct)
 
 void bsp_haptic_set_rail(bsp_haptic_rail_t rail)
 {
-    if (rail > BSP_HAPTIC_RAIL_6V5) rail = BSP_HAPTIC_RAIL_6V5;
+    if (rail != BSP_HAPTIC_RAIL_6V0 && rail != BSP_HAPTIC_RAIL_6V5) return;
     portENTER_CRITICAL(&s_lock);
     s_st.rail = rail;
     portEXIT_CRITICAL(&s_lock);

@@ -8,17 +8,32 @@
 extern "C" {
 #endif
 
+#define BSP_HAPTIC_GAIN_MIN 20
+#define BSP_HAPTIC_GAIN_MAX 100
+
 typedef enum {
-    BSP_HAPTIC_CLICK = 0,   /* Crisp 1-cycle Taptic click + active reverse-phase brake */
-    BSP_HAPTIC_DOUBLE,      /* Crisp double-tap (two clicks 65ms apart) */
+    BSP_HAPTIC_CLICK = 0,   /* Single balanced confirmation pulse */
+    BSP_HAPTIC_DOUBLE,      /* Crisp double-tap (two clicks with a 65ms gap) */
     BSP_HAPTIC_TICK,        /* Ultra-short mechanical rotary crown micro-detent */
     BSP_HAPTIC_THUMP,       /* Heavy damped low-end impact */
     BSP_HAPTIC_BUZZ,        /* 250ms pure sine at current freq_hz (for F0 resonance sweep) */
+    /* Semantic effects (UIFeedbackGenerator-style). UI code should prefer these. */
+    BSP_HAPTIC_TAP,         /* Button press: TICK waveform at 60% of master gain */
+    BSP_HAPTIC_SUCCESS,     /* Result OK: Soft TICK then CLICK (rising) */
+    BSP_HAPTIC_ERROR,       /* Rejected: three fading TICKs */
 } bsp_haptic_effect_t;
 
+/* Semantic aliases used by the UI layer. */
+#define HAP_SELECTION  BSP_HAPTIC_TICK    /* wheel detent, slider step, preview change */
+#define HAP_TAP        BSP_HAPTIC_TAP     /* any button press */
+#define HAP_CONFIRM    BSP_HAPTIC_CLICK   /* start, apply, confirm */
+#define HAP_SUCCESS    BSP_HAPTIC_SUCCESS /* operation completed */
+#define HAP_ERROR      BSP_HAPTIC_ERROR   /* operation failed */
+#define HAP_IMPACT     BSP_HAPTIC_THUMP   /* heavy physical impact */
+
 typedef enum {
-    BSP_HAPTIC_RAIL_5V0 = 0,   /* 5.0V Auto-Boost (ultra-gentle) */
-    BSP_HAPTIC_RAIL_5V5,       /* 5.5V Auto-Boost */
+    BSP_HAPTIC_RAIL_5V0 = 0,   /* Legacy value, unavailable on AW86927 */
+    BSP_HAPTIC_RAIL_5V5,       /* Legacy value, unavailable on AW86927 */
     BSP_HAPTIC_RAIL_6V0,       /* 6.0V Auto-Boost (safe default for 9R iPhone 16P LRA) */
     BSP_HAPTIC_RAIL_6V5,       /* 6.5V Auto-Boost (max safe rail for 9R LRA; avoids >=7.5V OCD latch) */
 } bsp_haptic_rail_t;
@@ -28,7 +43,7 @@ typedef struct {
     uint8_t i2c_addr;
     uint16_t chip_id;
     uint16_t freq_hz;          /* Active drive frequency (80..240 Hz) */
-    uint8_t gain_pct;          /* 20..100 % */
+    uint8_t gain_pct;          /* Master gain, 20..100 % */
     bsp_haptic_rail_t rail;
     uint8_t last_sysint;       /* Last read SYSINT (0x02) fault/done flags */
     uint32_t play_count;
@@ -38,12 +53,15 @@ typedef struct {
     bool f0_calibrating;       /* True while a calibration run is in progress */
     uint16_t f0_code;          /* Raw CONTRD14/15 code: F0 = 384000 / code */
     uint32_t fault_count;      /* Total real-fault (SCP/UVL/OCD/OT) events seen */
-    bool fault_locked;         /* True after too many faults: playback off until reboot */
+    bool fault_locked;         /* Paused until a successful recheck. */
+    bool checking;
+    uint32_t rl_mohm;
     char status_msg[64];
 } bsp_haptic_status_t;
 
 esp_err_t bsp_haptic_init(void);
 bool bsp_haptic_is_ready(void);
+esp_err_t bsp_haptic_recheck_async(void);
 
 /* Non-blocking playback request (safe to call from LVGL UI thread) */
 esp_err_t bsp_haptic_play_async(bsp_haptic_effect_t effect);

@@ -188,6 +188,14 @@ static void imu_worker_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(40));
             continue;
         }
+        /* Yield shared I2C bus while LRA haptic is firing so AW86927 never
+         * contends with 66Hz IMU bursts (matches diagnostic UI bus quietness). */
+        if (s_vib_blank && !cal_active) {
+            last_us = esp_timer_get_time();
+            still_frames = 0;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
         if (!s_data.ready) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -293,8 +301,17 @@ static void imu_worker_task(void *arg)
             roll  = 0.88f * (roll  + gy * dt) + 0.12f * acc_roll;
             pitch = 0.88f * (pitch - gx * dt) + 0.12f * acc_pitch;
 
-            if (!s_vib_blank && (fabsf(g_norm - 1.0f) > 0.75f || fabsf(gx) > 260.0f || fabsf(gy) > 260.0f)) {
-                shake_hold_until_us = now + 700000LL;
+            /* Require a deliberate multi-frame high-G shake (>1.25g deviation),
+             * not a single wrist turn or tap acceleration. */
+            static uint8_t shake_hits = 0;
+            if (!s_vib_blank && fabsf(g_norm - 1.0f) > 1.25f) {
+                if (shake_hits < 10) shake_hits++;
+                if (shake_hits >= 3) {
+                    shake_hold_until_us = now + 500000LL;
+                    shake_hits = 0;
+                }
+            } else if (shake_hits > 0) {
+                shake_hits--;
             }
 
             portENTER_CRITICAL(&s_imu_lock);

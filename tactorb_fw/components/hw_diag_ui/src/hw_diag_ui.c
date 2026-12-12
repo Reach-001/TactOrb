@@ -44,6 +44,9 @@ static lv_obj_t *s_tileview = NULL;
 static lv_obj_t *s_tiles[PAGE_COUNT] = {0};
 static lv_obj_t *s_page_dots[PAGE_COUNT] = {0};
 static int s_active_page = 0;
+static lv_obj_t *s_nav_overlay = NULL;
+static lv_timer_t *s_anim_timer = NULL;
+static lv_timer_t *s_telemetry_timer = NULL;
 
 /* Page 0: Dashboard & 60FPS Benchmark */
 static lv_obj_t *s_anim_ring = NULL;
@@ -663,6 +666,12 @@ static void wifi_scan_task(void *arg)
     static bool wifi_inited = false;
 
     if (!wifi_inited) {
+        wifi_mode_t cur_mode;
+        if (esp_wifi_get_mode(&cur_mode) == ESP_OK) {
+            wifi_inited = true;
+        }
+    }
+    if (!wifi_inited) {
         esp_netif_init();
         esp_err_t ev_err = esp_event_loop_create_default();
         if (ev_err == ESP_OK || ev_err == ESP_ERR_INVALID_STATE) {
@@ -995,6 +1004,29 @@ static void refresh_haptic_controls(void)
     }
 }
 
+static void refresh_haptic_state(const bsp_haptic_status_t *hs)
+{
+    if (!s_lbl_hap_chip) return;
+    if (!hs->chip_id) {
+        lv_label_set_text(s_lbl_hap_chip, "AW86927 unavailable");
+    } else {
+        const char *state = hs->checking ? "Checking" : hs->fault_locked ? "Paused" :
+                            hs->ready ? "Ready" : "Offline";
+        lv_label_set_text_fmt(s_lbl_hap_chip, "%s | RL %u mOhm | INT %02X",
+                              state, (unsigned)hs->rl_mohm, (unsigned)hs->last_sysint);
+    }
+    lv_obj_set_style_text_color(s_lbl_hap_chip, hs->checking ? COL_YELLOW :
+                                hs->ready ? COL_GREEN : COL_RED, 0);
+}
+
+static void on_hap_recheck(lv_event_t *e)
+{
+    (void)e;
+    esp_err_t err = bsp_haptic_recheck_async();
+    if (s_lbl_hap_stat) lv_label_set_text(s_lbl_hap_stat, err == ESP_OK ?
+                                          "Checking LRA..." : "Recheck only when paused");
+}
+
 static void on_hap_effect(lv_event_t *e)
 {
     bsp_haptic_effect_t eff = (bsp_haptic_effect_t)(intptr_t)lv_event_get_user_data(e);
@@ -1020,7 +1052,7 @@ static void on_hap_rail_cycle(lv_event_t *e)
     (void)e;
     bsp_haptic_status_t hs;
     bsp_haptic_get_status(&hs);
-    bsp_haptic_rail_t next = (bsp_haptic_rail_t)(((int)hs.rail + 1) % 4);
+    bsp_haptic_rail_t next = hs.rail == BSP_HAPTIC_RAIL_6V0 ? BSP_HAPTIC_RAIL_6V5 : BSP_HAPTIC_RAIL_6V0;
     bsp_haptic_set_rail(next);
     refresh_haptic_controls();
 }
@@ -1062,22 +1094,15 @@ static void build_page_haptic(lv_obj_t *parent)
     lv_label_set_text(lbl_t, "LRA HAPTIC");
     lv_obj_set_style_text_font(lbl_t, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(lbl_t, COL_ORANGE, 0);
-    lv_obj_align(lbl_t, LV_ALIGN_TOP_MID, 0, 48);
+    lv_obj_align(lbl_t, LV_ALIGN_TOP_MID, 0, 32);
 
     bsp_haptic_status_t hs;
     bsp_haptic_get_status(&hs);
 
     s_lbl_hap_chip = lv_label_create(parent);
-    if (hs.ready) {
-        lv_label_set_text_fmt(s_lbl_hap_chip, "AW86927 @ 0x%02X (ID %04X) | 9R LRA",
-                              hs.i2c_addr, (unsigned)hs.chip_id);
-        lv_obj_set_style_text_color(s_lbl_hap_chip, COL_GREEN, 0);
-    } else {
-        lv_label_set_text(s_lbl_hap_chip, "AW86927 0x5A NACK (Check R1/R2/VBAT)");
-        lv_obj_set_style_text_color(s_lbl_hap_chip, COL_RED, 0);
-    }
+    refresh_haptic_state(&hs);
     lv_obj_set_style_text_font(s_lbl_hap_chip, &lv_font_montserrat_14, 0);
-    lv_obj_align(s_lbl_hap_chip, LV_ALIGN_TOP_MID, 0, 74);
+    lv_obj_align(s_lbl_hap_chip, LV_ALIGN_TOP_MID, 0, 60);
 
     /* Row 1: CLICK | DOUBLE | TICK */
     static const char *r1_txt[3] = { "CLICK", "DOUBLE", "TICK" };
@@ -1087,7 +1112,7 @@ static void build_page_haptic(lv_obj_t *parent)
     for (int i = 0; i < 3; i++) {
         lv_obj_t *b = lv_btn_create(parent);
         lv_obj_set_size(b, 102, 46);
-        lv_obj_align(b, LV_ALIGN_CENTER, r1_x[i], -78);
+        lv_obj_align(b, LV_ALIGN_CENTER, r1_x[i], -115);
         style_pill_btn(b, r1_col[i]);
         lv_obj_add_event_cb(b, on_hap_effect, LV_EVENT_CLICKED, (void *)(intptr_t)r1_eff[i]);
         lv_obj_t *lb = lv_label_create(b);
@@ -1099,7 +1124,7 @@ static void build_page_haptic(lv_obj_t *parent)
     /* Row 2: THUMP | BUZZ 250ms (Resonance Sweep) */
     lv_obj_t *b_thump = lv_btn_create(parent);
     lv_obj_set_size(b_thump, 146, 46);
-    lv_obj_align(b_thump, LV_ALIGN_CENTER, -82, -18);
+    lv_obj_align(b_thump, LV_ALIGN_CENTER, -82, -61);
     style_pill_btn(b_thump, COL_GREEN);
     lv_obj_add_event_cb(b_thump, on_hap_effect, LV_EVENT_CLICKED, (void *)(intptr_t)BSP_HAPTIC_THUMP);
     lv_obj_t *lt = lv_label_create(b_thump);
@@ -1109,7 +1134,7 @@ static void build_page_haptic(lv_obj_t *parent)
 
     lv_obj_t *b_buzz = lv_btn_create(parent);
     lv_obj_set_size(b_buzz, 166, 46);
-    lv_obj_align(b_buzz, LV_ALIGN_CENTER, 82, -18);
+    lv_obj_align(b_buzz, LV_ALIGN_CENTER, 82, -61);
     style_pill_btn(b_buzz, lv_color_hex(0x008080));
     lv_obj_add_event_cb(b_buzz, on_hap_effect, LV_EVENT_CLICKED, (void *)(intptr_t)BSP_HAPTIC_BUZZ);
     lv_obj_t *lbz = lv_label_create(b_buzz);
@@ -1120,7 +1145,7 @@ static void build_page_haptic(lv_obj_t *parent)
     /* Row 3: Frequency Tuner  [-10]  150 Hz  [+10] */
     lv_obj_t *b_fdec = lv_btn_create(parent);
     lv_obj_set_size(b_fdec, 64, 40);
-    lv_obj_align(b_fdec, LV_ALIGN_CENTER, -110, 42);
+    lv_obj_align(b_fdec, LV_ALIGN_CENTER, -110, -9);
     style_pill_btn(b_fdec, COL_CARD);
     lv_obj_set_style_border_width(b_fdec, 1, 0);
     lv_obj_set_style_border_color(b_fdec, COL_BORDER, 0);
@@ -1133,11 +1158,11 @@ static void build_page_haptic(lv_obj_t *parent)
     lv_label_set_text_fmt(s_lbl_hap_freq, "%u Hz", (unsigned)hs.freq_hz);
     lv_obj_set_style_text_font(s_lbl_hap_freq, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(s_lbl_hap_freq, COL_YELLOW, 0);
-    lv_obj_align(s_lbl_hap_freq, LV_ALIGN_CENTER, 0, 42);
+    lv_obj_align(s_lbl_hap_freq, LV_ALIGN_CENTER, 0, -9);
 
     lv_obj_t *b_finc = lv_btn_create(parent);
     lv_obj_set_size(b_finc, 64, 40);
-    lv_obj_align(b_finc, LV_ALIGN_CENTER, 110, 42);
+    lv_obj_align(b_finc, LV_ALIGN_CENTER, 110, -9);
     style_pill_btn(b_finc, COL_CARD);
     lv_obj_set_style_border_width(b_finc, 1, 0);
     lv_obj_set_style_border_color(b_finc, COL_BORDER, 0);
@@ -1149,7 +1174,7 @@ static void build_page_haptic(lv_obj_t *parent)
     /* Row 4: Rail Voltage | Gain % */
     lv_obj_t *b_rail = lv_btn_create(parent);
     lv_obj_set_size(b_rail, 134, 38);
-    lv_obj_align(b_rail, LV_ALIGN_CENTER, -72, 94);
+    lv_obj_align(b_rail, LV_ALIGN_CENTER, -72, 38);
     style_pill_btn(b_rail, COL_CARD);
     lv_obj_set_style_border_width(b_rail, 1, 0);
     lv_obj_set_style_border_color(b_rail, COL_BLUE, 0);
@@ -1161,7 +1186,7 @@ static void build_page_haptic(lv_obj_t *parent)
 
     lv_obj_t *b_gain = lv_btn_create(parent);
     lv_obj_set_size(b_gain, 118, 38);
-    lv_obj_align(b_gain, LV_ALIGN_CENTER, 72, 94);
+    lv_obj_align(b_gain, LV_ALIGN_CENTER, 72, 38);
     style_pill_btn(b_gain, COL_CARD);
     lv_obj_set_style_border_width(b_gain, 1, 0);
     lv_obj_set_style_border_color(b_gain, COL_ORANGE, 0);
@@ -1176,12 +1201,14 @@ static void build_page_haptic(lv_obj_t *parent)
     lv_label_set_text(s_lbl_hap_stat, hs.status_msg);
     lv_obj_set_style_text_font(s_lbl_hap_stat, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_lbl_hap_stat, COL_MUTED, 0);
-    lv_obj_align(s_lbl_hap_stat, LV_ALIGN_CENTER, 0, 134);
+    lv_obj_set_width(s_lbl_hap_stat, 360);
+    lv_obj_set_style_text_align(s_lbl_hap_stat, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_lbl_hap_stat, LV_ALIGN_CENTER, 0, 79);
 
     /* F0 auto-calibration (chip-native BEMF detection, 3x median, NVS saved) */
     lv_obj_t *b_f0 = lv_btn_create(parent);
-    lv_obj_set_size(b_f0, 180, 40);
-    lv_obj_align(b_f0, LV_ALIGN_CENTER, 0, 178);
+    lv_obj_set_size(b_f0, 96, 40);
+    lv_obj_align(b_f0, LV_ALIGN_CENTER, -59, 131);
     style_pill_btn(b_f0, COL_CARD);
     lv_obj_set_style_border_width(b_f0, 1, 0);
     lv_obj_set_style_border_color(b_f0, COL_GREEN, 0);
@@ -1191,6 +1218,16 @@ static void build_page_haptic(lv_obj_t *parent)
     lv_obj_set_style_text_font(lf0, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(lf0, COL_GREEN, 0);
     lv_obj_center(lf0);
+
+    lv_obj_t *check = lv_btn_create(parent);
+    lv_obj_set_size(check, 110, 40);
+    lv_obj_align(check, LV_ALIGN_CENTER, 52, 131);
+    style_pill_btn(check, COL_BLUE);
+    lv_obj_add_event_cb(check, on_hap_recheck, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *label = lv_label_create(check);
+    lv_label_set_text(label, "RECHECK");
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
+    lv_obj_center(label);
 }
 
 /* =========================== Timers ====================================== */
@@ -1429,10 +1466,11 @@ static void telemetry_timer_cb(lv_timer_t *t)
         /* Also refresh the frequency label: F0 calibration runs in a
          * background task and changes freq_hz without a button tap. */
         refresh_haptic_controls();
+        refresh_haptic_state(&hs);
         if (s_lbl_hap_stat) {
             lv_label_set_text(s_lbl_hap_stat, hs.status_msg);
             lv_obj_set_style_text_color(s_lbl_hap_stat,
-                                        (hs.last_sysint & 0xA6) ? COL_RED :
+                                        (hs.fault_locked || (hs.last_sysint & 0xA6)) ? COL_RED :
                                         (hs.ready ? COL_GREEN : COL_MUTED), 0);
         }
     }
@@ -1490,6 +1528,7 @@ void hw_diag_ui_create(const bsp_i2c_scan_result_t *initial_i2c)
 
     /* Floating Bottom Navigation Overlay: [<]  ● ○ ○ ○ ○ ○ ○ ○  [>] (opaque for faster swipe!) */
     lv_obj_t *nav = lv_obj_create(scr);
+    s_nav_overlay = nav;
     lv_obj_set_size(nav, 244, 40);
     lv_obj_align(nav, LV_ALIGN_BOTTOM_MID, 0, -24);
     lv_obj_set_style_bg_color(nav, lv_color_hex(0x12151C), 0);
@@ -1539,6 +1578,42 @@ void hw_diag_ui_create(const bsp_i2c_scan_result_t *initial_i2c)
     update_page_dots(0);
 
     /* 60Hz animation & VU timer + 250ms telemetry timer */
-    lv_timer_create(anim_60fps_timer_cb, 16, NULL);
-    lv_timer_create(telemetry_timer_cb, 250, NULL);
+    s_anim_timer = lv_timer_create(anim_60fps_timer_cb, 16, NULL);
+    s_telemetry_timer = lv_timer_create(telemetry_timer_cb, 250, NULL);
+}
+
+/* Destroy the diagnostic UI so the consumer UI can take the screen back.
+ * Timers first (they are the only other writers of these objects), then
+ * the nav overlay and the tileview (all page widgets are its children and
+ * are freed with it). Cached pointers are cleared so a stale callback can
+ * never touch a freed object. Safe to call when not created (no-op). */
+void hw_diag_ui_destroy(void)
+{
+    if (s_anim_timer) { lv_timer_del(s_anim_timer); s_anim_timer = NULL; }
+    if (s_telemetry_timer) { lv_timer_del(s_telemetry_timer); s_telemetry_timer = NULL; }
+    if (s_nav_overlay) { lv_obj_del(s_nav_overlay); s_nav_overlay = NULL; }
+    if (s_tileview) { lv_obj_del(s_tileview); s_tileview = NULL; }
+    for (int i = 0; i < PAGE_COUNT; i++) {
+        s_tiles[i] = NULL;
+        s_page_dots[i] = NULL;
+    }
+    s_active_page = 0;
+    s_anim_ring = NULL; s_lbl_fps = NULL; s_lbl_frametime = NULL;
+    s_lbl_bat = NULL; s_lbl_boot = NULL; s_lbl_mem = NULL; s_lbl_bl = NULL;
+    s_btn_led = NULL; s_lbl_led = NULL; s_ring_angle = 0;
+    s_lbl_tp_info = NULL; s_tp_cursor = NULL;
+    for (int i = 0; i < TRAIL_POOL_LEN; i++) s_trail_dots[i] = NULL;
+    s_trail_head = 0;
+    s_bar_mic1 = NULL; s_bar_mic2 = NULL; s_lbl_audio_stat = NULL; s_lbl_vol = NULL;
+    s_disp_overlay = NULL; s_disp_ring = NULL; s_disp_cross_h = NULL;
+    s_disp_cross_v = NULL; s_lbl_disp_mode = NULL; s_disp_mode = 0;
+    s_lbl_i2c_list = NULL; s_lbl_wifi_res = NULL;
+    s_lbl_imu_chip = NULL; s_lbl_imu_acc = NULL; s_lbl_imu_gyr = NULL;
+    s_lbl_imu_pose = NULL; s_lbl_imu_cal = NULL; s_imu_ball = NULL;
+    s_ball_x = 0.0f; s_ball_y = 0.0f; s_ball_vx = 0.0f; s_ball_vy = 0.0f;
+    for (int i = 0; i < 4; i++) s_btn_nfc[i] = NULL;
+    s_lbl_nfc_io = NULL; s_lbl_nfc_stat = NULL; s_lbl_nfc_uid = NULL; s_lbl_nfc_type = NULL;
+    s_lbl_hap_chip = NULL; s_lbl_hap_stat = NULL; s_lbl_hap_freq = NULL;
+    s_lbl_hap_rail = NULL; s_lbl_hap_gain = NULL;
+    ESP_LOGI(TAG, "hw_diag_ui destroyed");
 }

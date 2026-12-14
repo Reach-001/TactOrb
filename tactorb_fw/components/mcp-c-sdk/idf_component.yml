@@ -1,0 +1,5 @@
+dependencies:
+  espressif/cjson: 1.*
+  idf: '>=5.4'
+description: MCP SDK for ESP32 devices (local copy for TactOrb)
+version: 2.0.1

@@ -48,20 +48,36 @@ void app_ui_pages_set_ambient(bool ambient);
  * false to the previous one. Only meaningful while EDIT is shown. */
 void app_ui_pages_edit_swipe(bool next);
 
+/** Apply the currently previewed watch face and return to HOME. */
+void app_ui_pages_edit_apply(void);
+
+/** True while the user is actively dragging the upper brightness arc on QUICK. */
+bool app_ui_pages_quick_arc_active(void);
+
 /** Toggle the pending card in the WALLET overlay (from swipe arbiter). */
 void app_ui_pages_wallet_toggle(void);
 
 /** Switch & activate next CUID card immediately (shake or P5 blind-op). */
 void app_ui_pages_wallet_quick_switch(void);
 
-/** Trigger real IMU shake action on active toy page (e.g. dice roll). */
-void app_ui_pages_toy_shake(void);
+/** Pre-select a card index (0=Card1, 1=Card2, 2=CE Share) for the next Wallet build. */
+void app_ui_wallet_set_initial_card(int card_idx);
+
+#define APP_UI_DICE_BACK_WIDTH 48
+
+/** Trigger an immediate physical 3D dice roll when on the 3D dice page. */
+void app_ui_pages_dice_roll_now(void);
 
 /** Toggle Pomodoro timer from IMU face-down flip gesture. */
 void app_ui_focus_toggle_from_flip(void);
 
+/** Programmatically start/stop Pomodoro focus timer (used by AI MCP). */
+void app_ui_focus_start_minutes(int minutes);
+void app_ui_focus_stop(void);
+
 /** True if the Pomodoro focus timer is actively counting down. */
 bool app_ui_focus_is_running(void);
+bool app_ui_focus_get_live(int *out_remain_sec, bool *out_resting, bool *out_paused);
 
 #ifdef __cplusplus
 }

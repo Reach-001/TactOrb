@@ -23,6 +23,8 @@
 #include "app_ui_theme.h"
 #include "app_ui_pages.h"
 
+#include "bsp_ai.h"
+#include "bsp_audio.h"
 #include "bsp_display.h"
 #include "bsp_haptic.h"
 #include "bsp_i2c.h"
@@ -39,15 +41,19 @@
 #include <string.h>
 #include <time.h>
 #include <sys/time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "lvgl.h"
+#include "extra/others/snapshot/lv_snapshot.h"
 
 static const char *TAG = "app_ui";
 
 /* ---- gesture thresholds ---- */
 #define TAP_MAX_DIST_PX     12
 #define TAP_MAX_MS          250
-#define LONG_PRESS_MS       600
+#define LONG_PRESS_MS       520
 #define HOME_SWIPE_COMMIT   68
 #define BACK_LOCK_PX        18
 #define BACK_COMMIT_PX      80
@@ -82,6 +88,7 @@ static bool s_g_pressed = false;
 static int16_t s_g_sx = 0, s_g_sy = 0;
 static uint32_t s_g_st_ms = 0;
 static bool s_g_long_fired = false;
+static bool s_g_hold_pre_fired = false;
 static bool s_g_detent_fired = false;
 static bool s_g_dragged = false;
 static bool s_g_on_blank = false;
@@ -90,6 +97,7 @@ static int8_t s_g_home_axis = 0;     /* 0=none, 1=horizontal, 2=vertical */
 static int8_t s_g_back_dir = 0;      /* +1 right-swipe back, -1 right-edge left-swipe back */
 static bool s_g_back_locked = false;
 static bool s_g_back_rejected = false;
+static bool s_g_quick_arc_used = false;
 static bool s_nav_animating = false;
 static bool s_nav_commit_pending = false;
 
@@ -105,7 +113,6 @@ static int s_target_brightness = 80;
 static uint8_t s_flip_down_ticks = 0;
 static bool s_flip_latched = false;
 static uint32_t s_flip_cooldown_ms = 0;
-static uint32_t s_shake_cooldown_ms = 0;
 static bool s_mag_docked = false;
 static uint8_t s_mag_on_ticks = 0;
 static uint8_t s_mag_off_ticks = 0;
@@ -219,7 +226,54 @@ void app_ui_rebuild_home(void)
     }
 }
 
-/* ---- hold ring for long-press on HOME ---- */
+/* ---- Apple Watch full-face snapshot shrink/expand on HOME <-> EDIT ---- */
+static uint8_t *s_snap_buf = NULL;
+static uint32_t s_snap_buf_sz = 0;
+static lv_img_dsc_t s_snap_dsc = {0};
+static lv_obj_t *s_hold_snap_img = NULL;
+static lv_obj_t *s_expand_img = NULL;
+static lv_obj_t *s_expand_ring = NULL;
+
+static void expand_anim_clear(void)
+{
+    if (s_expand_img) {
+        lv_anim_del(s_expand_img, NULL);
+        lv_obj_del(s_expand_img);
+        s_expand_img = NULL;
+    }
+    if (s_expand_ring) {
+        lv_obj_del(s_expand_ring);
+        s_expand_ring = NULL;
+    }
+}
+
+static void expand_step_cb(void *var, int32_t p_q10)
+{
+    (void)var;
+    /* p_q10: 0 (50% preview card) -> 1024 (100% full-screen HOME) */
+    int32_t dy = -29 + ((29 * p_q10) >> 10);
+    if (s_expand_img) {
+        int32_t zoom = 128 + ((128 * p_q10) >> 10);
+        lv_img_set_zoom(s_expand_img, (uint16_t)zoom);
+        lv_obj_set_y(s_expand_img, (lv_coord_t)dy);
+    }
+    if (s_expand_ring) {
+        int32_t sz = 249 + ((215 * p_q10) >> 10);
+        int32_t cy = 233 + dy;
+        lv_obj_set_size(s_expand_ring, (lv_coord_t)sz, (lv_coord_t)sz);
+        lv_obj_set_pos(s_expand_ring, (lv_coord_t)(233 - sz / 2), (lv_coord_t)(cy - sz / 2));
+        lv_obj_set_style_border_opa(s_expand_ring, (lv_opa_t)(220 - ((220 * p_q10) >> 10)), 0);
+    }
+}
+
+static void expand_ready_cb(lv_anim_t *a)
+{
+    (void)a;
+    expand_anim_clear();
+    if (s_page == APP_UI_PAGE_HOME) {
+        home_set_visible(true);
+    }
+}
 
 static void hold_ring_clear(void)
 {
@@ -227,30 +281,76 @@ static void hold_ring_clear(void)
         lv_obj_del(s_hold_ring);
         s_hold_ring = NULL;
     }
+    if (s_hold_snap_img) {
+        lv_obj_del(s_hold_snap_img);
+        s_hold_snap_img = NULL;
+        if (s_page == APP_UI_PAGE_HOME) {
+            home_set_visible(true);
+        }
+    }
 }
 
 static void hold_ring_update(uint32_t dt_ms)
 {
-    if (!s_scr) return;
-    if (!s_hold_ring) {
-        const app_ui_theme_t *th = app_ui_theme_get(s_dark);
-        s_hold_ring = lv_arc_create(s_scr);
-        lv_obj_set_size(s_hold_ring, 442, 442);
-        lv_obj_set_pos(s_hold_ring, 12, 12);
-        lv_arc_set_rotation(s_hold_ring, 270);
-        lv_arc_set_bg_angles(s_hold_ring, 0, 360);
-        lv_arc_set_range(s_hold_ring, 0, LONG_PRESS_MS);
-        lv_obj_set_style_arc_opa(s_hold_ring, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_arc_width(s_hold_ring, 5, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_color(s_hold_ring, th->accent, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_rounded(s_hold_ring, true, LV_PART_INDICATOR);
-        lv_obj_set_style_bg_opa(s_hold_ring, LV_OPA_TRANSP, LV_PART_KNOB);
-        lv_obj_set_style_bg_opa(s_hold_ring, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(s_hold_ring, 0, 0);
-        lv_obj_clear_flag(s_hold_ring, LV_OBJ_FLAG_CLICKABLE);
+    if (!s_scr || !s_home_cont) return;
+    if (!s_hold_snap_img) {
+        uint32_t need = lv_snapshot_buf_size_needed(s_home_cont, LV_IMG_CF_TRUE_COLOR);
+        if (need > 0 && (!s_snap_buf || s_snap_buf_sz < need)) {
+            if (s_snap_buf) heap_caps_free(s_snap_buf);
+            s_snap_buf = heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            s_snap_buf_sz = s_snap_buf ? need : 0;
+        }
+        if (s_snap_buf && s_snap_buf_sz >= need) {
+            memset(s_snap_buf, 0, need);
+            if (lv_snapshot_take_to_buf(s_home_cont, LV_IMG_CF_TRUE_COLOR,
+                                        &s_snap_dsc, s_snap_buf, s_snap_buf_sz) == LV_RES_OK) {
+                home_set_visible(false);
+                s_hold_snap_img = lv_img_create(s_scr);
+                lv_img_set_src(s_hold_snap_img, &s_snap_dsc);
+                lv_obj_set_pos(s_hold_snap_img, 0, 0);
+                lv_img_set_pivot(s_hold_snap_img, 233, 233);
+                lv_img_set_antialias(s_hold_snap_img, false);
+                lv_obj_clear_flag(s_hold_snap_img, LV_OBJ_FLAG_CLICKABLE);
+            }
+        }
+        if (!s_hold_ring) {
+            const app_ui_theme_t *th = app_ui_theme_get(s_dark);
+            s_hold_ring = lv_obj_create(s_scr);
+            lv_obj_set_size(s_hold_ring, 464, 464);
+            lv_obj_set_pos(s_hold_ring, 1, 1);
+            lv_obj_set_style_radius(s_hold_ring, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(s_hold_ring, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(s_hold_ring, 3, 0);
+            lv_obj_set_style_border_color(s_hold_ring, th->accent, 0);
+            lv_obj_set_style_border_opa(s_hold_ring, 0, 0);
+            lv_obj_set_style_shadow_width(s_hold_ring, 0, 0);
+            lv_obj_clear_flag(s_hold_ring, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        }
     }
-    int32_t val = (int32_t)(dt_ms > LONG_PRESS_MS ? LONG_PRESS_MS : dt_ms);
-    lv_arc_set_value(s_hold_ring, val);
+    int32_t span = (int32_t)(LONG_PRESS_MS - 80);
+    int32_t el = (int32_t)dt_ms - 80;
+    if (el < 0) el = 0;
+    if (el > span) el = span;
+    /* Smooth cubic ease-out: entire 466x466 watch face shrinks 100% -> 50% (233x233)
+     * and glides center 233 -> 204 to land pixel-exact inside the EDIT preview card! */
+    int32_t rem = span - el;
+    int64_t r3 = (int64_t)rem * rem * rem;
+    int64_t s3 = (int64_t)span * span * span;
+    int32_t p_q10 = 1024 - (int32_t)((r3 * 1024) / s3);
+
+    int32_t dy = -((29 * p_q10) >> 10);
+    if (s_hold_snap_img) {
+        int32_t zoom = 256 - ((128 * p_q10) >> 10); /* 256 (100%) -> 128 (50% = 233px) */
+        lv_img_set_zoom(s_hold_snap_img, (uint16_t)zoom);
+        lv_obj_set_y(s_hold_snap_img, (lv_coord_t)dy);
+    }
+    if (s_hold_ring) {
+        int32_t sz = 464 - ((215 * p_q10) >> 10);   /* 464 -> 249 (exact EDIT frame) */
+        int32_t cy = 233 + dy;
+        lv_obj_set_size(s_hold_ring, (lv_coord_t)sz, (lv_coord_t)sz);
+        lv_obj_set_pos(s_hold_ring, (lv_coord_t)(233 - sz / 2), (lv_coord_t)(cy - sz / 2));
+        lv_obj_set_style_border_opa(s_hold_ring, (lv_opa_t)(30 + ((200 * p_q10) >> 10)), 0);
+    }
 }
 
 /* ---- theme & getters ---- */
@@ -319,7 +419,7 @@ static void page_enter_ready_cb(lv_anim_t *a)
 static void page_animate_in(lv_obj_t *cont, lv_dir_t from)
 {
     /* Pure integer translation — ZERO software transform_zoom / opa layers! */
-    if (s_page == APP_UI_PAGE_WALLET) {
+    if (s_page == APP_UI_PAGE_WALLET || s_page == APP_UI_PAGE_EDIT) {
         home_set_visible(false);
         s_animating = false;
         return;
@@ -489,14 +589,14 @@ static void settle_back_ready_cb(lv_anim_t *a)
     if (commit) {
         if (!s_g_detent_fired) bsp_haptic_play_async(HAP_SELECTION);
         router_pop_now(true);
-    } else if (s_page != APP_UI_PAGE_HOME && s_page != APP_UI_PAGE_AI && s_page != APP_UI_PAGE_WALLET) {
+    } else if (s_page != APP_UI_PAGE_HOME && s_page != APP_UI_PAGE_AI) {
         home_set_visible(false);
     }
 }
 
 static void settle_back_anim(int8_t dir, bool commit)
 {
-    if (s_page == APP_UI_PAGE_AI || s_page == APP_UI_PAGE_WALLET) {
+    if (s_page == APP_UI_PAGE_AI) {
         if (commit) close_overlay_anim();
         return;
     }
@@ -507,6 +607,7 @@ static void settle_back_anim(int8_t dir, bool commit)
         }
         return;
     }
+    if (commit && s_nav_depth <= 2) home_set_visible(true);
     s_nav_animating = true;
     s_nav_commit_pending = commit;
     lv_anim_del(s_page_cont, NULL);
@@ -516,24 +617,130 @@ static void settle_back_anim(int8_t dir, bool commit)
                     lv_anim_path_ease_out, settle_back_ready_cb);
 }
 
+void app_ui_notify_activity(void)
+{
+    s_last_activity_ms = lv_tick_get();
+}
+
+void app_ui_drag_page_x(int16_t dx)
+{
+    if (!s_page_cont || s_nav_animating) return;
+    if (s_nav_depth <= 2) home_set_visible(true);
+    if (dx > 466) dx = 466;
+    if (dx < -466) dx = -466;
+    lv_obj_set_x(s_page_cont, (lv_coord_t)dx);
+}
+
+void app_ui_finish_drag_page_x(int8_t dir, bool commit)
+{
+    if (s_nav_animating) return;
+    if (dir == 0) dir = -1;
+    /* Wallet already fires its own selection detent during horizontal drag */
+    s_g_detent_fired = true;
+    settle_back_anim(dir, commit);
+}
+
+static void settle_vertical_close(int8_t dir_y)
+{
+    if (!s_page_cont || s_nav_animating) {
+        router_pop_now(true);
+        return;
+    }
+    if (s_nav_depth <= 2) home_set_visible(true);
+    s_nav_animating = true;
+    s_nav_commit_pending = true;
+    lv_anim_del(s_page_cont, NULL);
+    anim_start_prop(s_page_cont, anim_set_y_cb,
+                    lv_obj_get_y(s_page_cont), (int32_t)dir_y * 466, 180,
+                    lv_anim_path_ease_out, settle_back_ready_cb);
+}
+
 void app_ui_nav_go(app_ui_page_t page, const char *param)
 {
-    router_go(page, param, LV_DIR_NONE, true);
+    expand_anim_clear();
+    lv_dir_t from = (page == APP_UI_PAGE_EDIT || page == APP_UI_PAGE_WALLET ||
+                     page == APP_UI_PAGE_AI || page == APP_UI_PAGE_DOCK ||
+                     page == APP_UI_PAGE_HOME) ? LV_DIR_NONE : LV_DIR_RIGHT;
+    router_go(page, param, from, true);
 }
 
 void app_ui_nav_back(void)
 {
     if (s_nav_animating) return;
-    if (s_page == APP_UI_PAGE_AI || s_page == APP_UI_PAGE_WALLET) {
+    if (s_page == APP_UI_PAGE_AI) {
         close_overlay_anim();
+        return;
+    }
+    if (s_page == APP_UI_PAGE_WALLET) {
+        s_g_detent_fired = false;
+        settle_back_anim(-1, true);
+        return;
+    }
+    if (s_page == APP_UI_PAGE_QUICK && s_nav_depth == 2) {
+        settle_vertical_close(-1);
+        return;
+    }
+    if (s_page == APP_UI_PAGE_LAUNCHER && s_nav_depth == 2) {
+        settle_vertical_close(1);
         return;
     }
     router_pop_now(false);
 }
 
+void app_ui_nav_back_expand(void)
+{
+    expand_anim_clear();
+    if (!s_scr || !s_home_cont) {
+        router_pop_now(false);
+        return;
+    }
+    /* Ensure HOME is momentarily visible to capture a fresh snapshot of the newly chosen face */
+    home_set_visible(true);
+    lv_obj_update_layout(s_home_cont);
+    uint32_t need = lv_snapshot_buf_size_needed(s_home_cont, LV_IMG_CF_TRUE_COLOR);
+    if (need > 0 && (!s_snap_buf || s_snap_buf_sz < need)) {
+        if (s_snap_buf) heap_caps_free(s_snap_buf);
+        s_snap_buf = heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_snap_buf_sz = s_snap_buf ? need : 0;
+    }
+    bool got_snap = false;
+    if (s_snap_buf && s_snap_buf_sz >= need) {
+        memset(s_snap_buf, 0, need);
+        got_snap = (lv_snapshot_take_to_buf(s_home_cont, LV_IMG_CF_TRUE_COLOR,
+                                            &s_snap_dsc, s_snap_buf, s_snap_buf_sz) == LV_RES_OK);
+    }
+    router_pop_now(false);
+    if (!got_snap || s_page != APP_UI_PAGE_HOME) return;
+
+    home_set_visible(false);
+    s_expand_img = lv_img_create(s_scr);
+    lv_img_set_src(s_expand_img, &s_snap_dsc);
+    lv_obj_set_pos(s_expand_img, 0, -29);
+    lv_img_set_pivot(s_expand_img, 233, 233);
+    lv_img_set_zoom(s_expand_img, 128);
+    lv_img_set_antialias(s_expand_img, false);
+    lv_obj_clear_flag(s_expand_img, LV_OBJ_FLAG_CLICKABLE);
+
+    const app_ui_theme_t *th = app_ui_theme_get(s_dark);
+    s_expand_ring = lv_obj_create(s_scr);
+    lv_obj_set_size(s_expand_ring, 249, 249);
+    lv_obj_set_pos(s_expand_ring, 108, 80);
+    lv_obj_set_style_radius(s_expand_ring, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(s_expand_ring, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_expand_ring, 3, 0);
+    lv_obj_set_style_border_color(s_expand_ring, th->accent, 0);
+    lv_obj_set_style_border_opa(s_expand_ring, 220, 0);
+    lv_obj_set_style_shadow_width(s_expand_ring, 0, 0);
+    lv_obj_clear_flag(s_expand_ring, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    anim_start_prop(s_expand_img, expand_step_cb, 0, 1024, 210,
+                    lv_anim_path_ease_out, expand_ready_cb);
+}
+
 static void router_home(void)
 {
     wake_from_ambient(false);
+    expand_anim_clear();
     if (s_page == APP_UI_PAGE_HOME && s_nav_depth <= 1) return;
     s_animating = false;
     s_nav_animating = false;
@@ -561,6 +768,7 @@ static void gesture_cb(lv_event_t *e)
         s_g_pressed = true;
         s_g_dragged = false;
         s_g_long_fired = false;
+        s_g_hold_pre_fired = false;
         s_g_detent_fired = false;
         s_g_sx = p.x;
         s_g_sy = p.y;
@@ -569,10 +777,16 @@ static void gesture_cb(lv_event_t *e)
         s_g_back_locked = false;
         s_g_back_rejected = false;
         s_g_back_dir = 0;
+        s_g_quick_arc_used = false;
 
         lv_obj_t *tgt = lv_event_get_target(e);
         s_g_on_blank = (tgt == s_page_cont || tgt == s_home_cont);
-        s_g_on_slider = (tgt != NULL && lv_obj_check_type(tgt, &lv_slider_class));
+        bool on_interactive_toy = s_page == APP_UI_PAGE_STUB &&
+            ((p.x >= 48 && strcmp(s_stub_param, "棘轮") == 0) ||
+             (p.x >= APP_UI_DICE_BACK_WIDTH && strcmp(s_stub_param, "骰子") == 0));
+        s_g_on_slider = on_interactive_toy ||
+                        (tgt != NULL && (lv_obj_check_type(tgt, &lv_slider_class) ||
+                                         lv_obj_check_type(tgt, &lv_arc_class)));
         return;
     }
 
@@ -614,28 +828,40 @@ static void gesture_cb(lv_event_t *e)
                 if (!s_g_detent_fired && ap >= HOME_SWIPE_COMMIT) {
                     s_g_detent_fired = true;
                     bsp_haptic_play_async(HAP_SELECTION);
+                    bsp_audio_play_tick_async();
                 } else if (s_g_detent_fired && ap < HOME_SWIPE_COMMIT - 18) {
                     s_g_detent_fired = false;
                 }
                 return;
             }
-            /* Still stationary: check 600ms long-press for face edit */
+            /* Still stationary: check 600ms long-press for face edit (Apple Watch Force-Touch ramp) */
             uint32_t dt = lv_tick_get() - s_g_st_ms;
             if (dist < TAP_MAX_DIST_PX && dt >= 80) {
                 hold_ring_update(dt);
+                if (!s_g_hold_pre_fired && dt >= (LONG_PRESS_MS / 2)) {
+                    s_g_hold_pre_fired = true;
+                    bsp_haptic_play_async(HAP_SELECTION);
+                    bsp_audio_play_tick_async();
+                }
             }
             if (dt >= LONG_PRESS_MS && dist < TAP_MAX_DIST_PX) {
                 s_g_long_fired = true;
-                hold_ring_clear();
                 bsp_haptic_play_async(HAP_CONFIRM);
+                bsp_audio_play_press_async();
                 app_ui_nav_go(APP_UI_PAGE_EDIT, NULL);
+                hold_ring_clear();
             }
             return;
         }
 
-        /* 2. Sub-page effortless full-screen right-swipe back (or right-edge inward) */
+        if (s_page == APP_UI_PAGE_QUICK && app_ui_pages_quick_arc_active()) {
+            s_g_quick_arc_used = true;
+            return;
+        }
+        /* 2. Sub-page effortless full-screen right-swipe back (skipped while dragging QUICK arc) */
         if (s_page != APP_UI_PAGE_DIAG && s_page != APP_UI_PAGE_EDIT &&
             s_page != APP_UI_PAGE_AI && s_page != APP_UI_PAGE_WALLET &&
+            !(s_page == APP_UI_PAGE_QUICK && (s_nav_depth <= 2 || s_g_quick_arc_used)) &&
             !s_animating) {
             if (!s_g_back_locked && !s_g_back_rejected && dist > BACK_LOCK_PX) {
                 if (dx > 0 && adx * 10 > ady * 14) {
@@ -660,6 +886,7 @@ static void gesture_cb(lv_event_t *e)
                 if (!s_g_detent_fired && amount >= BACK_COMMIT_PX) {
                     s_g_detent_fired = true;
                     bsp_haptic_play_async(HAP_SELECTION);
+                    bsp_audio_play_tick_async();
                 } else if (s_g_detent_fired && amount < BACK_COMMIT_PX - 18) {
                     s_g_detent_fired = false;
                 }
@@ -667,8 +894,16 @@ static void gesture_cb(lv_event_t *e)
             }
         }
 
-        /* 3. Modal overlay live pull-down drag (pure y translation -> 60FPS) */
-        if ((s_page == APP_UI_PAGE_AI || s_page == APP_UI_PAGE_WALLET) &&
+        /* 3. Modal overlay live pull-down drag & QUICK bottom-1/3 (y>=312) pull-up dismiss */
+        if (s_page == APP_UI_PAGE_QUICK && s_nav_depth == 2 && s_page_cont &&
+            s_g_sy >= 312 && !s_g_quick_arc_used && !app_ui_pages_quick_arc_active() &&
+            dy < -14 && ady * 10 > adx * 14) {
+            home_set_visible(true);
+            int lift = dy < -280 ? -280 : dy;
+            lv_obj_set_y(s_page_cont, (lv_coord_t)lift);
+            return;
+        }
+        if (s_page == APP_UI_PAGE_AI &&
             s_page_cont && dy > 16 && ady * 10 > adx * 14) {
             int drop = dy > 260 ? 260 : dy;
             lv_obj_set_y(s_page_cont, (lv_coord_t)drop);
@@ -728,9 +963,9 @@ static void gesture_cb(lv_event_t *e)
         lv_dir_t from = LV_DIR_NONE;
         if (axis == 1 && adx >= HOME_SWIPE_COMMIT) {
             if (dx > 0) { target = APP_UI_PAGE_WALLET; from = LV_DIR_BOTTOM; }
-            else        { target = APP_UI_PAGE_GLANCE; from = LV_DIR_RIGHT; }
+            else        { target = APP_UI_PAGE_FOCUS;  from = LV_DIR_RIGHT;  }
         } else if (axis == 2 && ady >= HOME_SWIPE_COMMIT) {
-            if (dy > 0) { target = APP_UI_PAGE_QUICK;    from = LV_DIR_TOP; }
+            if (dy > 0) { target = APP_UI_PAGE_QUICK;    from = LV_DIR_TOP;    }
             else        { target = APP_UI_PAGE_LAUNCHER; from = LV_DIR_BOTTOM; }
         }
 
@@ -747,22 +982,35 @@ static void gesture_cb(lv_event_t *e)
         return;
     }
 
-    /* Modal overlay tap on dark scrim above sheet -> close */
+    /* Modal overlay tap on dark scrim above sheet -> close; EDIT tap -> apply immediately */
     if (!s_g_dragged && dist < TAP_MAX_DIST_PX && dt < TAP_MAX_MS) {
-        if (s_g_on_blank &&
-            ((s_page == APP_UI_PAGE_AI && p.y < 220) ||
-             (s_page == APP_UI_PAGE_WALLET && p.y < 68))) {
+        if (s_page == APP_UI_PAGE_EDIT) {
+            app_ui_pages_edit_apply();
+            return;
+        }
+        if (s_g_on_blank && s_page == APP_UI_PAGE_AI) {
             close_overlay_anim();
         }
         return;
     }
 
-    /* Reverse the opening swipe even when starting on a button. */
+    /* Reverse the opening swipe even when starting on a button (direction-conserved). */
     if (s_nav_depth == 2 && s_nav_stack[0] == APP_UI_PAGE_HOME) {
-        if ((s_page == APP_UI_PAGE_QUICK    && dy <= -60 && ady * 10 > adx * 14) ||
-            (s_page == APP_UI_PAGE_LAUNCHER && dy >=  60 && ady * 10 > adx * 14)) {
+        if (s_page == APP_UI_PAGE_QUICK) {
+            if (s_g_sy >= 312 && !s_g_quick_arc_used && !app_ui_pages_quick_arc_active() &&
+                dy <= -55 && ady * 10 > adx * 14) {
+                bsp_haptic_play_async(HAP_SELECTION);
+                settle_vertical_close(-1);
+                return;
+            }
+            if (s_page_cont && lv_obj_get_y(s_page_cont) != 0) {
+                anim_start_prop(s_page_cont, anim_set_y_cb, lv_obj_get_y(s_page_cont), 0, 150,
+                                lv_anim_path_ease_out, NULL);
+            }
+        }
+        if (s_page == APP_UI_PAGE_LAUNCHER && dy >= 60 && ady * 10 > adx * 14) {
             bsp_haptic_play_async(HAP_SELECTION);
-            app_ui_nav_back();
+            settle_vertical_close(1);
             return;
         }
     }
@@ -775,23 +1023,20 @@ static void gesture_cb(lv_event_t *e)
     }
     if (s_page == APP_UI_PAGE_EDIT && dist >= 64 && adx * 10 >= ady * 14) {
         bsp_haptic_play_async(HAP_SELECTION);
+        bsp_audio_play_tick_async();
         app_ui_pages_edit_swipe(dx < 0);
         return;
     }
 
-    /* Modal overlays: swipe down closes (or snaps back if short); Wallet card flip */
-    if (s_page == APP_UI_PAGE_AI || s_page == APP_UI_PAGE_WALLET) {
+    /* AI modal overlay: swipe down closes (or snaps back if short).
+     * WALLET owns its own full-screen vertical-stack / horizontal-back gesture layer. */
+    if (s_page == APP_UI_PAGE_AI) {
         if (dy >= 65 && ady * 100 > adx * 125) {
             close_overlay_anim();
             return;
         }
         if (s_page_cont && lv_obj_get_y(s_page_cont) != 0) {
             anim_start_prop(s_page_cont, anim_set_y_cb, lv_obj_get_y(s_page_cont), 0, 160, lv_anim_path_ease_out, NULL);
-        }
-        if (s_page == APP_UI_PAGE_WALLET &&
-            ((adx >= 60 && adx * 100 > ady * 125) ||
-             (dy <= -60 && ady * 100 > adx * 125))) {
-            app_ui_pages_wallet_toggle();
         }
     }
 }
@@ -814,6 +1059,10 @@ static void poll_hardware_events(void)
                 wake_from_ambient(false);
             }
 
+            // 骰盅朝下时仍允许后台计时，避免翻转操作暂停番茄钟。
+            bool dice = s_page == APP_UI_PAGE_STUB && strcmp(s_stub_param, "骰子") == 0;
+            if (dice && imu.shaking) s_last_activity_ms = now;
+
             /* Face-down flip toggles Pomodoro (400ms stable + 1.5s cooldown) */
             if (imu.face_down) {
                 if (s_flip_down_ticks < 20) s_flip_down_ticks++;
@@ -821,7 +1070,7 @@ static void poll_hardware_events(void)
                     (int32_t)(now - s_flip_cooldown_ms) >= 0) {
                     s_flip_latched = true;
                     s_flip_cooldown_ms = now + 1500;
-                    if (s_page == APP_UI_PAGE_FOCUS || app_ui_focus_is_running()) {
+                    if (!dice && (s_page == APP_UI_PAGE_FOCUS || app_ui_focus_is_running())) {
                         s_last_activity_ms = now;
                         app_ui_focus_toggle_from_flip();
                         ESP_LOGI(TAG, "IMU face-down flip -> toggle Pomodoro");
@@ -832,16 +1081,6 @@ static void poll_hardware_events(void)
                 s_flip_latched = false;
             }
 
-            /* Shake gesture (1.2s cooldown): Dice roll only (disabled on Wallet
-             * to prevent accidental card switching when tapping a door reader;
-             * use touch swipe or BOOT double-click to switch cards). */
-            if (imu.shaking && (int32_t)(now - s_shake_cooldown_ms) >= 0) {
-                s_shake_cooldown_ms = now + 1200;
-                if (s_page == APP_UI_PAGE_STUB) {
-                    s_last_activity_ms = now;
-                    app_ui_pages_toy_shake();
-                }
-            }
         }
     }
 
@@ -856,7 +1095,14 @@ static void poll_hardware_events(void)
                 if (s_mag_on_ticks >= 2 && !s_mag_docked) {
                     s_mag_docked = true;
                     wake_from_ambient(false);
-                    bsp_haptic_play_async(HAP_IMPACT);
+                    /* Skip heavy LRA boost thump if already sitting on the dock at boot
+                     * or while VBAT is low (<3.6V on TP4054 without power-path isolation). */
+                    bsp_battery_info_t bat = {0};
+                    bool low_vbat = (bsp_power_read_battery(&bat) == ESP_OK &&
+                                     bat.voltage_mv >= 1500 && bat.voltage_mv < 3600);
+                    if (now >= 3000 && !low_vbat) {
+                        bsp_haptic_play_async(HAP_IMPACT);
+                    }
                     bsp_wifi_time_status_t wt = {0};
                     bsp_wifi_time_get_status(&wt);
                     if (s_page != APP_UI_PAGE_AI && s_page != APP_UI_PAGE_WALLET &&
@@ -877,6 +1123,101 @@ static void poll_hardware_events(void)
     }
 }
 
+/* ---- Core 0 (AI MCP) -> Core 1 (LVGL) thread-safe UI action queue ---- */
+typedef enum {
+    UI_AI_ACT_NONE = 0,
+    UI_AI_ACT_BRIGHTNESS,
+    UI_AI_ACT_THEME,
+    UI_AI_ACT_FOCUS_START,
+    UI_AI_ACT_FOCUS_STOP,
+    UI_AI_ACT_NFC_SHARE,
+    UI_AI_ACT_ROLL_DICE,
+} ui_ai_act_type_t;
+
+typedef struct {
+    ui_ai_act_type_t type;
+    int value;
+} ui_ai_act_t;
+
+static QueueHandle_t s_ai_act_q = NULL;
+static ui_ai_act_type_t s_deferred_nav = UI_AI_ACT_NONE;
+static uint32_t s_deferred_nav_deadline_ms = 0;
+
+static void post_ai_act(ui_ai_act_type_t type, int value)
+{
+    if (!s_ai_act_q) return;
+    ui_ai_act_t act = { .type = type, .value = value };
+    xQueueSend(s_ai_act_q, &act, 0);
+}
+
+static bool ai_hook_get_dark(void) { return s_dark; }
+static bool ai_hook_get_focus(int *rem, bool *rest, bool *paused)
+{
+    return app_ui_focus_get_live(rem, rest, paused);
+}
+static void ai_hook_set_brightness(uint8_t pct) { post_ai_act(UI_AI_ACT_BRIGHTNESS, (int)pct); }
+static void ai_hook_set_theme(bool dark)        { post_ai_act(UI_AI_ACT_THEME, dark ? 1 : 0); }
+static void ai_hook_focus_start(int mins)       { post_ai_act(UI_AI_ACT_FOCUS_START, mins); }
+static void ai_hook_focus_stop(void)            { post_ai_act(UI_AI_ACT_FOCUS_STOP, 0); }
+static void ai_hook_nfc_share(void)             { post_ai_act(UI_AI_ACT_NFC_SHARE, 0); }
+static void ai_hook_roll_dice(void)             { post_ai_act(UI_AI_ACT_ROLL_DICE, 0); }
+
+static void execute_deferred_nav(ui_ai_act_type_t nav)
+{
+    if (nav == UI_AI_ACT_NFC_SHARE) {
+        app_ui_wallet_set_initial_card(2);
+        app_ui_nav_go(APP_UI_PAGE_WALLET, NULL);
+    } else if (nav == UI_AI_ACT_ROLL_DICE) {
+        app_ui_nav_go(APP_UI_PAGE_STUB, "骰子");
+        app_ui_pages_dice_roll_now();
+    }
+}
+
+static void drain_ai_actions(void)
+{
+    if (!s_ai_act_q) return;
+    ui_ai_act_t act;
+    while (xQueueReceive(s_ai_act_q, &act, 0) == pdTRUE) {
+        s_last_activity_ms = lv_tick_get();
+        wake_from_ambient(false);
+        switch (act.type) {
+        case UI_AI_ACT_BRIGHTNESS:
+            app_ui_notify_brightness((uint8_t)act.value);
+            break;
+        case UI_AI_ACT_THEME:
+            app_ui_set_dark(act.value != 0);
+            break;
+        case UI_AI_ACT_FOCUS_START:
+            app_ui_focus_start_minutes(act.value);
+            break;
+        case UI_AI_ACT_FOCUS_STOP:
+            app_ui_focus_stop();
+            break;
+        case UI_AI_ACT_NFC_SHARE:
+        case UI_AI_ACT_ROLL_DICE:
+            /* Wait cleanly for XiaoZhi TTS confirmation to finish before switching pages */
+            s_deferred_nav = act.type;
+            s_deferred_nav_deadline_ms = lv_tick_get() + 3800;
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (s_deferred_nav != UI_AI_ACT_NONE) {
+        bsp_ai_status_t st = {0};
+        bsp_ai_get_status(&st);
+        uint32_t now = lv_tick_get();
+        bool tts_busy = (s_page == APP_UI_PAGE_AI &&
+                         (st.state == BSP_AI_STATE_SPEAKING || st.state == BSP_AI_STATE_THINKING));
+        if (!tts_busy || (int32_t)(now - s_deferred_nav_deadline_ms) >= 0) {
+            ui_ai_act_type_t nav = s_deferred_nav;
+            s_deferred_nav = UI_AI_ACT_NONE;
+            execute_deferred_nav(nav);
+        }
+    }
+}
+
 /* ---- 100ms tick: BOOT flag, hardware sensors, smooth brightness, AOD, auto-home ---- */
 
 static void tick_cb(lv_timer_t *t)
@@ -884,13 +1225,26 @@ static void tick_cb(lv_timer_t *t)
     (void)t;
     if (s_home_requested) {
         s_home_requested = false;
+        s_deferred_nav = UI_AI_ACT_NONE;
         router_home();
         return;
     }
+    drain_ai_actions();
     if (s_wallet_requested) {
         s_wallet_requested = false;
-        if (!s_ambient && s_page != APP_UI_PAGE_DIAG && s_page != APP_UI_PAGE_WALLET) {
-            router_go(APP_UI_PAGE_WALLET, NULL, LV_DIR_BOTTOM, true);
+        s_last_activity_ms = lv_tick_get();
+        wake_from_ambient(false);
+        if (s_page == APP_UI_PAGE_WALLET) {
+            app_ui_pages_wallet_quick_switch();
+        } else if (s_page != APP_UI_PAGE_DIAG) {
+            bsp_wifi_time_status_t wt = {0};
+            bsp_wifi_time_get_status(&wt);
+            if (wt.state != BSP_WIFI_STATE_PORTAL) {
+                /* Cancel any in-flight transition so BOOT double-click never silently drops */
+                s_animating = false;
+                s_nav_animating = false;
+                router_go(APP_UI_PAGE_WALLET, NULL, LV_DIR_NONE, true);
+            }
         }
         return;
     }
@@ -907,12 +1261,15 @@ static void tick_cb(lv_timer_t *t)
     }
 
     /* Living device idle state machine */
+    if (s_page == APP_UI_PAGE_AI && bsp_ai_is_active()) {
+        s_last_activity_ms = lv_tick_get();
+    }
     uint32_t idle = lv_tick_get() - s_last_activity_ms;
     if (s_page == APP_UI_PAGE_HOME && !s_ambient && idle >= AOD_IDLE_MS) {
         enter_ambient();
     } else if (s_page != APP_UI_PAGE_HOME && s_page != APP_UI_PAGE_DIAG &&
                s_page != APP_UI_PAGE_DOCK && idle >= AUTO_HOME_IDLE_MS &&
-               !app_ui_focus_is_running()) {
+               !app_ui_focus_is_running() && !(s_page == APP_UI_PAGE_AI && bsp_ai_is_active())) {
         bsp_wifi_time_status_t wt = {0};
         bsp_wifi_time_get_status(&wt);
         if (wt.state != BSP_WIFI_STATE_PORTAL) {
@@ -954,6 +1311,21 @@ void app_ui_create(void)
 
     /* Enable continuous IMU polling for raise-to-wake, flip Pomodoro, and shake */
     bsp_imu_set_polling(true);
+
+    if (!s_ai_act_q) {
+        s_ai_act_q = xQueueCreate(8, sizeof(ui_ai_act_t));
+    }
+    const bsp_ai_app_hooks_t ai_hooks = {
+        .get_dark_theme = ai_hook_get_dark,
+        .get_focus_state = ai_hook_get_focus,
+        .on_set_brightness = ai_hook_set_brightness,
+        .on_set_theme = ai_hook_set_theme,
+        .on_focus_start = ai_hook_focus_start,
+        .on_focus_stop = ai_hook_focus_stop,
+        .on_nfc_start_share = ai_hook_nfc_share,
+        .on_roll_dice = ai_hook_roll_dice,
+    };
+    bsp_ai_register_app_hooks(&ai_hooks);
 
     s_tick_timer = lv_timer_create(tick_cb, TICK_PERIOD_MS, NULL);
     ESP_LOGI(TAG, "app_ui Apple-grade live-underlay shell ready");

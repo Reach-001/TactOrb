@@ -2,6 +2,10 @@
 #include "bsp_haptic.h"
 #include "bsp_i2c.h"
 #include "bsp_pins.h"
+#include "bsp_apple_tock_pcm.h"
+#include "bsp_apple_sfx_pcm.h"
+#include "bsp_woodfish_pcm.h"
+#include "bsp_dice_pcm.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -9,13 +13,16 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "bsp_audio";
 
@@ -28,22 +35,43 @@ static const char *TAG = "bsp_audio";
 #define AUDIO_CMD_TICK          (1 << 3)
 #define AUDIO_CMD_BOUND         (1 << 4)
 #define AUDIO_CMD_TIMER_DONE    (1 << 5)
+#define AUDIO_CMD_WOODFISH      (1 << 6)
+#define AUDIO_CMD_PRESS         (1 << 7)
+#define AUDIO_CMD_SUCCESS       (1 << 8)
+#define AUDIO_CMD_DICE          (1 << 9)
 
-#define MICRO_TICK_FRAMES       384  /* 8.0 ms @ 48 kHz (crisp 5ms impulse + 3ms silence) */
-#define MICRO_TICK_VARIANTS     4    /* 4 subtle micro-pitch variants (±1.5%) */
+#define MICRO_TICK_FRAMES       APPLE_TOCK_PCM_FRAMES /* 10.0 ms @ 48 kHz (1x DMA descriptor: real Apple iOS Tock) */
+#define MICRO_TICK_VARIANTS     4    /* 4 subtle micro-pitch variants (±2.2%) */
 
 static i2s_chan_handle_t s_tx_chan = NULL;
 static i2s_chan_handle_t s_rx_chan = NULL;
 static esp_codec_dev_handle_t s_spk_dev = NULL;
 static esp_codec_dev_handle_t s_mic_dev = NULL;
 static EventGroupHandle_t s_audio_ev = NULL;
+static SemaphoreHandle_t s_tx_mux = NULL;
+static SemaphoreHandle_t s_rx_mux = NULL;
+static volatile bool s_ai_session = false;
 
-/* Static DMA-safe buffers kept off audio_worker_task stack */
-static int16_t s_mon_buf[256 * 2];
-static int16_t s_chime_buf[256 * 2];
-static int16_t s_tick_pcm[MICRO_TICK_VARIANTS][MICRO_TICK_FRAMES * 2];
-static int16_t s_bound_pcm[MICRO_TICK_FRAMES * 2];
+/* Static PCM staging buffers in PSRAM (I2S driver copies into internal DMA descriptors) */
+static EXT_RAM_BSS_ATTR int16_t s_mon_buf[256 * 2];
+static EXT_RAM_BSS_ATTR int16_t s_chime_buf[256 * 2];
+static EXT_RAM_BSS_ATTR int16_t s_tick_pcm[MICRO_TICK_VARIANTS][MICRO_TICK_FRAMES * 2];
+static EXT_RAM_BSS_ATTR int16_t s_tick_scaled_buf[MICRO_TICK_FRAMES * 2];
+static EXT_RAM_BSS_ATTR int16_t s_bound_pcm[MICRO_TICK_FRAMES * 2];
+static EXT_RAM_BSS_ATTR int16_t s_ai_rx_48k[960 * 3 * 2]; /* 60ms @ 48kHz stereo */
+static EXT_RAM_BSS_ATTR int16_t s_ai_tx_48k[960 * 3 * 2]; /* 60ms @ 48kHz stereo */
+static int32_t s_ai_dc_prev_x = 0;
+static int32_t s_ai_dc_prev_y = 0;
 static uint8_t s_tick_var_idx = 0;
+/* Lock-free 8-slot impact event ring for 4-voice polyphonic real-foley dice mixer */
+static uint16_t s_dice_ring[8];
+static uint8_t s_dice_ring_wr = 0;
+static uint8_t s_dice_ring_rd = 0;
+static uint8_t s_dice_floor_idx = 0;
+static uint8_t s_dice_wall_idx = 0;
+static uint32_t s_dice_prng = 0x2468ACE1U;
+static volatile uint8_t s_dice_gain_pct = 30;
+static int64_t s_last_tick_us = 0;
 
 static volatile bool s_spk_ready = false;
 static volatile bool s_mic_ready = false;
@@ -205,7 +233,13 @@ esp_err_t bsp_audio_play_boot_chime(void)
         }
         int todo = total_frames - done;
         if (todo > chunk_frames) todo = chunk_frames;
-        esp_codec_dev_write(s_spk_dev, &pcm[done * 2], (int)(todo * 4));
+        int ret = esp_codec_dev_write(s_spk_dev, &pcm[done * 2], (int)(todo * 4));
+        if (ret != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "Boot chime write failed at frame %d: %d", done, ret);
+            heap_caps_free(pcm);
+            s_state = BSP_AUDIO_STATE_IDLE;
+            return ESP_FAIL;
+        }
         done += todo;
     }
 
@@ -233,35 +267,22 @@ static void play_pleasant_chime(void)
     esp_codec_dev_write(s_spk_dev, s_chime_buf, sizeof(s_chime_buf));
 }
 
-static void synth_ceramic_tick(int16_t *dst_stereo, float pitch_mul, float peak_scale)
+static void load_apple_tock_variant(int16_t *dst_stereo, float pitch_mul, float gain)
 {
     memset(dst_stereo, 0, MICRO_TICK_FRAMES * 2 * sizeof(int16_t));
-
-    /* Dead-damped steel-ball-on-thick-ceramic click @ 48 kHz (1.8ms total):
-     * - Ultra-fast decay (tau = 0.22..0.48ms, <= 1.8 cycles) eliminates any
-     *   perceptible "bottle-cap / bell" ring while preserving razor-crisp
-     *   ceramic-glass impact texture up to 9.6 kHz. */
-    const int active = 96; /* 2.0 ms @ 48 kHz */
-    const float f1 = 2950.0f * pitch_mul;
-    const float f2 = 5950.0f * pitch_mul;
-    const float f3 = 9600.0f * pitch_mul;
-
-    float raw[96];
-    float max_abs = 0.0001f;
-    for (int i = 0; i < active; i++) {
-        float t = (float)i / (float)AUDIO_SAMPLE_RATE;
-        float m1 = 0.56f * sinf(2.0f * (float)M_PI * f1 * t) * expf(-t / 0.00046f);
-        float m2 = 0.34f * sinf(2.0f * (float)M_PI * f2 * t) * expf(-t / 0.00030f);
-        float m3 = 0.22f * sinf(2.0f * (float)M_PI * f3 * t) * expf(-t / 0.00018f);
-        float tail = (i > active - 16) ? ((float)(active - i) / 16.0f) : 1.0f;
-        raw[i] = (m1 + m2 + m3) * tail;
-        float ab = fabsf(raw[i]);
-        if (ab > max_abs) max_abs = ab;
-    }
-
-    float norm = peak_scale / max_abs;
-    for (int i = 0; i < active; i++) {
-        int16_t pcm = (int16_t)(raw[i] * norm);
+    float lp = 0.0f; /* Gentle ~3.4 kHz 1-pole warmth filter to tame tiny speaker plastic glare */
+    for (int i = 0; i < (int)MICRO_TICK_FRAMES; i++) {
+        float src_idx = (float)i * pitch_mul;
+        int i0 = (int)src_idx;
+        if (i0 >= (int)APPLE_TOCK_PCM_FRAMES - 1) break;
+        float frac = src_idx - (float)i0;
+        float s = (1.0f - frac) * (float)s_apple_tock_pcm[i0]
+                + frac * (float)s_apple_tock_pcm[i0 + 1];
+        lp = 0.48f * s + 0.52f * lp;
+        float v = lp * gain;
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32767.0f) v = -32767.0f;
+        int16_t pcm = (int16_t)v;
         dst_stereo[i * 2]     = pcm;
         dst_stereo[i * 2 + 1] = pcm;
     }
@@ -269,27 +290,208 @@ static void synth_ceramic_tick(int16_t *dst_stereo, float pitch_mul, float peak_
 
 static void synth_micro_ticks(void)
 {
-    /* 1. Four subtly varied dead-damped steel-on-ceramic clicks (5200 peak) */
-    static const float pmul[MICRO_TICK_VARIANTS] = { 1.000f, 1.016f, 0.988f, 1.008f };
+    /* 1. Four subtly pitch-varied real Apple iOS Picker Wheel Tocks (intimate volume, warm body) */
+    static const float pmul[MICRO_TICK_VARIANTS] = { 0.940f, 0.960f, 0.920f, 0.950f };
     for (int v = 0; v < MICRO_TICK_VARIANTS; v++) {
-        synth_ceramic_tick(s_tick_pcm[v], pmul[v], 5200.0f);
+        load_apple_tock_variant(s_tick_pcm[v], pmul[v], 0.46f);
     }
 
-    /* 2. Deeper damped ceramic end-stop for bounds 1 / 120 */
-    synth_ceramic_tick(s_bound_pcm, 0.55f, 6800.0f);
+    /* 2. Slightly deeper end-stop / boundary detent tock */
+    load_apple_tock_variant(s_bound_pcm, 0.82f, 0.56f);
+}
+
+static void play_mono_pcm_clip(const int16_t *pcm, uint32_t frames)
+{
+    if (!s_spk_ready || !s_spk_dev || s_volume == 0 || !pcm || frames == 0) return;
+
+    uint32_t pos = 0;
+    while (pos < frames) {
+        uint32_t chunk = frames - pos;
+        if (chunk > 240U) chunk = 240U;
+        for (uint32_t i = 0; i < chunk; i++) {
+            int16_t v = pcm[pos + i];
+            s_chime_buf[i * 2]     = v;
+            s_chime_buf[i * 2 + 1] = v;
+        }
+        esp_codec_dev_write(s_spk_dev, s_chime_buf, chunk * 2 * sizeof(int16_t));
+        pos += chunk;
+    }
+
+    /* Flush 3 full 480-frame DMA descriptors (30ms) of pure digital zero */
+    memset(s_chime_buf, 0, 240 * 2 * sizeof(int16_t));
+    for (int f = 0; f < 6; f++) {
+        esp_codec_dev_write(s_spk_dev, s_chime_buf, 240 * 2 * sizeof(int16_t));
+    }
+}
+
+/* 4-voice real-time polyphonic woodfish mixer: checks AUDIO_CMD_WOODFISH every 5ms
+ * (240 frames) so rapid tapping triggers new overlapping wooden strikes immediately
+ * (<5ms latency, natural wood-cavity tail overlap, zero delayed ghost knock). */
+static void play_woodfish_strike(void)
+{
+    if (!s_spk_ready || !s_spk_dev || s_volume == 0) return;
+
+    uint32_t vpos[4] = { 0, WOODFISH_PCM_FRAMES, WOODFISH_PCM_FRAMES, WOODFISH_PCM_FRAMES };
+    int quiet_chunks = 0;
+
+    while (quiet_chunks < 6) {
+        if (xEventGroupClearBits(s_audio_ev, AUDIO_CMD_WOODFISH) & AUDIO_CMD_WOODFISH) {
+            /* Pick an idle voice, or steal the voice furthest into its decay tail */
+            int best = 0;
+            for (int v = 1; v < 4; v++) {
+                if (vpos[v] > vpos[best]) best = v;
+            }
+            vpos[best] = 0;
+            quiet_chunks = 0;
+        }
+
+        bool any_active = false;
+        for (int v = 0; v < 4; v++) {
+            if (vpos[v] < WOODFISH_PCM_FRAMES) {
+                any_active = true;
+                break;
+            }
+        }
+
+        if (!any_active) {
+            memset(s_chime_buf, 0, 240 * 2 * sizeof(int16_t));
+            esp_codec_dev_write(s_spk_dev, s_chime_buf, 240 * 2 * sizeof(int16_t));
+            quiet_chunks++;
+            continue;
+        }
+
+        for (uint32_t i = 0; i < 240U; i++) {
+            int32_t acc = 0;
+            for (int v = 0; v < 4; v++) {
+                if (vpos[v] < WOODFISH_PCM_FRAMES) {
+                    acc += (int32_t)s_woodfish_pcm[vpos[v]++];
+                }
+            }
+            /* Gentle soft-knee limiter prevents harsh clipping when 3-4 taps overlap */
+            if (acc > 26000) acc = 26000 + ((acc - 26000) >> 2);
+            else if (acc < -26000) acc = -26000 + ((acc + 26000) >> 2);
+            if (acc > 32767) acc = 32767;
+            else if (acc < -32768) acc = -32768;
+            int16_t s = (int16_t)acc;
+            s_chime_buf[i * 2]     = s;
+            s_chime_buf[i * 2 + 1] = s;
+        }
+        esp_codec_dev_write(s_spk_dev, s_chime_buf, 240 * 2 * sizeof(int16_t));
+    }
+}
+
+/* 4-voice real-time polyphonic real-foley dice impact mixer:
+ * Uses 8 studio-recorded isolated single dice impacts (4 floor tabletop + 4 rim/wall),
+ * polls every 5ms (240 frames) so rapid double-corner clacks overlap naturally with
+ * velocity-mapped warmth filtering and zero cutoff/popping. */
+static void play_dice_clack_poly(void)
+{
+    if (!s_spk_ready || !s_spk_dev || s_volume == 0) return;
+
+    struct {
+        uint32_t pos;
+        uint8_t var;
+        int32_t gain_q8;
+        int32_t lp;
+        int32_t alpha_q8;
+    } vc[4];
+    for (int v = 0; v < 4; v++) {
+        vc[v].pos = DICE_CLACK_FRAMES;
+        vc[v].var = 0;
+        vc[v].gain_q8 = 0;
+        vc[v].lp = 0;
+        vc[v].alpha_q8 = 256;
+    }
+
+    int quiet_chunks = 0;
+    while (quiet_chunks < 6) {
+        (void)xEventGroupClearBits(s_audio_ev, AUDIO_CMD_DICE);
+        uint8_t wr = __atomic_load_n(&s_dice_ring_wr, __ATOMIC_ACQUIRE);
+        while (s_dice_ring_rd != wr) {
+            uint16_t ev = s_dice_ring[s_dice_ring_rd & 7U];
+            s_dice_ring_rd++;
+            bool is_floor = (ev & 0x0100U) != 0;
+            uint8_t pct = (uint8_t)(ev & 0xFFU);
+            if (pct < 12) pct = 12;
+            if (pct > 100) pct = 100;
+
+            /* Pick an idle voice, or steal the voice furthest into its decay tail */
+            int best = 0;
+            for (int v = 1; v < 4; v++) {
+                if (vc[v].pos > vc[best].pos) best = v;
+            }
+
+            /* Never repeat the exact same foley hit consecutively */
+            s_dice_prng = s_dice_prng * 1664525U + 1013904223U;
+            uint8_t step = (uint8_t)(1U + ((s_dice_prng >> 24) % 3U));
+            uint8_t var;
+            if (is_floor) {
+                s_dice_floor_idx = (uint8_t)((s_dice_floor_idx + step) & 3U);
+                var = s_dice_floor_idx;
+            } else {
+                s_dice_wall_idx = (uint8_t)((s_dice_wall_idx + step) & 3U);
+                var = (uint8_t)(DICE_FLOOR_VARIANTS + s_dice_wall_idx);
+            }
+
+            /* Nonlinear acoustic velocity curve scaled by live tunable dice gain (0..100%) */
+            float norm = (float)pct * 0.01f;
+            float master = (float)s_dice_gain_pct * 0.01f;
+            float g = (0.14f + 0.86f * norm * sqrtf(norm)) * master;
+            int32_t alpha = (pct >= 72) ? 256 : (96 + ((int32_t)pct * 160) / 72);
+            vc[best].pos = 0;
+            vc[best].var = var;
+            vc[best].gain_q8 = (int32_t)(g * 256.0f);
+            vc[best].lp = 0;
+            vc[best].alpha_q8 = alpha;
+            quiet_chunks = 0;
+        }
+
+        bool any_active = false;
+        for (int v = 0; v < 4; v++) {
+            if (vc[v].pos < DICE_CLACK_FRAMES) {
+                any_active = true;
+                break;
+            }
+        }
+
+        if (!any_active) {
+            memset(s_chime_buf, 0, 240 * 2 * sizeof(int16_t));
+            esp_codec_dev_write(s_spk_dev, s_chime_buf, 240 * 2 * sizeof(int16_t));
+            quiet_chunks++;
+            continue;
+        }
+
+        for (uint32_t i = 0; i < 240U; i++) {
+            int32_t acc = 0;
+            for (int v = 0; v < 4; v++) {
+                if (vc[v].pos < DICE_CLACK_FRAMES) {
+                    int32_t raw = (int32_t)s_dice_clack_pcm[vc[v].var][vc[v].pos++];
+                    int32_t filt;
+                    if (vc[v].alpha_q8 >= 256) {
+                        filt = raw;
+                    } else {
+                        vc[v].lp += ((raw - vc[v].lp) * vc[v].alpha_q8) >> 8;
+                        filt = vc[v].lp;
+                    }
+                    acc += (filt * vc[v].gain_q8) >> 8;
+                }
+            }
+            /* Soft-knee limiter prevents harsh clipping on overlapping double-corner hits */
+            if (acc > 26000) acc = 26000 + ((acc - 26000) >> 2);
+            else if (acc < -26000) acc = -26000 + ((acc + 26000) >> 2);
+            if (acc > 32767) acc = 32767;
+            else if (acc < -32768) acc = -32768;
+            int16_t s = (int16_t)acc;
+            s_chime_buf[i * 2]     = s;
+            s_chime_buf[i * 2 + 1] = s;
+        }
+        esp_codec_dev_write(s_spk_dev, s_chime_buf, 240 * 2 * sizeof(int16_t));
+    }
 }
 
 static void play_timer_done_chime(void)
 {
-    if (!s_spk_ready || !s_spk_dev) return;
-    /* Crisp Apple-style crystalline 3-pulse timer completion chime */
-    const float notes[3] = { 1046.50f, 783.99f, 1046.50f };
-    const int samples_per_note = (AUDIO_SAMPLE_RATE * 120) / 1000;
-    for (int n = 0; n < 3; n++) {
-        play_note(notes[n], samples_per_note);
-    }
-    memset(s_chime_buf, 0, sizeof(s_chime_buf));
-    esp_codec_dev_write(s_spk_dev, s_chime_buf, sizeof(s_chime_buf));
+    play_mono_pcm_clip(s_apple_success_pcm, APPLE_SUCCESS_PCM_FRAMES);
 }
 
 esp_err_t bsp_audio_play_tone(uint16_t freq_hz, uint16_t dur_ms)
@@ -386,7 +588,9 @@ static void audio_worker_task(void *arg)
         TickType_t wait_ticks = (s_monitor_en && s_mic_ready) ? pdMS_TO_TICKS(10) : pdMS_TO_TICKS(50);
         EventBits_t bits = xEventGroupWaitBits(s_audio_ev,
                                                AUDIO_CMD_CHIME | AUDIO_CMD_REC_REPLAY | AUDIO_CMD_SET_VOL |
-                                               AUDIO_CMD_TICK | AUDIO_CMD_BOUND | AUDIO_CMD_TIMER_DONE,
+                                               AUDIO_CMD_TICK | AUDIO_CMD_BOUND | AUDIO_CMD_TIMER_DONE |
+                                               AUDIO_CMD_WOODFISH | AUDIO_CMD_PRESS | AUDIO_CMD_SUCCESS |
+                                               AUDIO_CMD_DICE,
                                                pdTRUE, pdFALSE, wait_ticks);
 
         if (bits & AUDIO_CMD_SET_VOL) {
@@ -395,11 +599,37 @@ static void audio_worker_task(void *arg)
             }
         }
 
+        if (s_ai_session) {
+            /* Yield I2S TX/RX exclusively to bsp_ai while keeping volume updates live */
+            continue;
+        }
+
         if (bits & AUDIO_CMD_TICK) {
-            if (s_spk_ready && s_spk_dev && s_volume > 0) {
-                int16_t *buf = s_tick_pcm[s_tick_var_idx];
+            if (s_spk_ready && s_spk_dev && s_volume > 0 &&
+                (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(20)) == pdTRUE)) {
+                int64_t now_us = esp_timer_get_time();
+                int64_t dt_ms = (s_last_tick_us > 0) ? ((now_us - s_last_tick_us) / 1000) : 200;
+                s_last_tick_us = now_us;
+
+                int16_t *src = s_tick_pcm[s_tick_var_idx];
                 s_tick_var_idx = (uint8_t)((s_tick_var_idx + 1) % MICRO_TICK_VARIANTS);
-                esp_codec_dev_write(s_spk_dev, buf, MICRO_TICK_FRAMES * 2 * sizeof(int16_t));
+
+                /* Dynamic velocity mapping: attenuate fast wheel spins (dt < 90ms)
+                 * down to 58% so rapid ticks stay silky instead of buzzing. */
+                if (dt_ms < 90) {
+                    float t = (float)(dt_ms - 18) / 72.0f;
+                    if (t < 0.0f) t = 0.0f;
+                    int32_t gain_q8 = (int32_t)((0.58f + 0.42f * t) * 256.0f);
+                    for (int i = 0; i < MICRO_TICK_FRAMES * 2; i++) {
+                        s_tick_scaled_buf[i] = (int16_t)(((int32_t)src[i] * gain_q8) >> 8);
+                    }
+                    esp_codec_dev_write(s_spk_dev, s_tick_scaled_buf,
+                                        MICRO_TICK_FRAMES * 2 * sizeof(int16_t));
+                } else {
+                    esp_codec_dev_write(s_spk_dev, src,
+                                        MICRO_TICK_FRAMES * 2 * sizeof(int16_t));
+                }
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
             }
             continue;
         }
@@ -408,6 +638,28 @@ static void audio_worker_task(void *arg)
             if (s_spk_ready && s_spk_dev && s_volume > 0) {
                 esp_codec_dev_write(s_spk_dev, s_bound_pcm, sizeof(s_bound_pcm));
             }
+            continue;
+        }
+
+        if (bits & AUDIO_CMD_DICE) {
+            play_dice_clack_poly();
+            continue;
+        }
+
+        if (bits & AUDIO_CMD_WOODFISH) {
+            play_woodfish_strike();
+            continue;
+        }
+
+        if (bits & AUDIO_CMD_PRESS) {
+            play_mono_pcm_clip(s_apple_press_pcm, APPLE_PRESS_PCM_FRAMES);
+            continue;
+        }
+
+        if (bits & AUDIO_CMD_SUCCESS) {
+            s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
+            play_mono_pcm_clip(s_apple_success_pcm, APPLE_SUCCESS_PCM_FRAMES);
+            s_state = BSP_AUDIO_STATE_IDLE;
             continue;
         }
 
@@ -432,7 +684,11 @@ static void audio_worker_task(void *arg)
         }
 
         if (s_monitor_en && s_mic_ready && s_mic_dev) {
-            int ret = esp_codec_dev_read(s_mic_dev, s_mon_buf, sizeof(s_mon_buf));
+            int ret = -1;
+            if (!s_rx_mux || xSemaphoreTake(s_rx_mux, pdMS_TO_TICKS(30)) == pdTRUE) {
+                ret = esp_codec_dev_read(s_mic_dev, s_mon_buf, sizeof(s_mon_buf));
+                if (s_rx_mux) xSemaphoreGive(s_rx_mux);
+            }
             if (ret == ESP_CODEC_DEV_OK) {
                 err_logged = false;
                 int32_t p1 = 0, p2 = 0;
@@ -484,6 +740,7 @@ esp_err_t bsp_audio_init(void)
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(BSP_I2S_PORT, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = 6;
     chan_cfg.dma_frame_num = 480; /* 10ms per DMA descriptor @ 48 kHz */
+    chan_cfg.auto_clear_before_cb = true;
     chan_cfg.auto_clear_after_cb = true;
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx_chan, &s_rx_chan), TAG, "I2S channel alloc");
 
@@ -584,9 +841,14 @@ esp_err_t bsp_audio_init(void)
 
     s_audio_ev = xEventGroupCreate();
     ESP_RETURN_ON_FALSE(s_audio_ev != NULL, ESP_ERR_NO_MEM, TAG, "EventGroup failed");
+    s_tx_mux = xSemaphoreCreateMutex();
+    s_rx_mux = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_tx_mux != NULL && s_rx_mux != NULL, ESP_ERR_NO_MEM, TAG, "Audio mutex failed");
 
-    BaseType_t ok = xTaskCreatePinnedToCore(audio_worker_task, "audio_task",
-                                            6144, NULL, 4, NULL, 0);
+    /* Permanent non-NVS worker: place 6KB stack in PSRAM (TCB stays in internal RAM) */
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(audio_worker_task, "audio_task",
+                                                    6144, NULL, 4, NULL, 0,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "audio_task failed");
 
     return ESP_OK;
@@ -627,6 +889,54 @@ esp_err_t bsp_audio_play_bound_async(void)
     return ESP_OK;
 }
 
+void bsp_audio_set_dice_gain_pct(uint8_t percent)
+{
+    if (percent > 100) percent = 100;
+    s_dice_gain_pct = percent;
+}
+
+esp_err_t bsp_audio_play_dice_impact_async(uint8_t intensity_pct, bool floor_hit)
+{
+    if (!s_audio_ev || !s_spk_ready || s_volume == 0 || s_dice_gain_pct == 0) return ESP_ERR_INVALID_STATE;
+    if (s_state != BSP_AUDIO_STATE_IDLE) return ESP_ERR_INVALID_STATE;
+    if (intensity_pct < 12) intensity_pct = 12;
+    if (intensity_pct > 100) intensity_pct = 100;
+    uint8_t wr = __atomic_load_n(&s_dice_ring_wr, __ATOMIC_RELAXED);
+    s_dice_ring[wr & 7U] = (uint16_t)((floor_hit ? 0x0100U : 0x0000U) | intensity_pct);
+    __atomic_store_n(&s_dice_ring_wr, (uint8_t)(wr + 1U), __ATOMIC_RELEASE);
+    xEventGroupSetBits(s_audio_ev, AUDIO_CMD_DICE);
+    return ESP_OK;
+}
+
+esp_err_t bsp_audio_play_dice_clack_async(uint8_t intensity_pct)
+{
+    return bsp_audio_play_dice_impact_async(intensity_pct, true);
+}
+
+esp_err_t bsp_audio_play_press_async(void)
+{
+    if (!s_audio_ev || !s_spk_ready || s_volume == 0) return ESP_ERR_INVALID_STATE;
+    if (s_state != BSP_AUDIO_STATE_IDLE) return ESP_ERR_INVALID_STATE;
+    xEventGroupSetBits(s_audio_ev, AUDIO_CMD_PRESS);
+    return ESP_OK;
+}
+
+esp_err_t bsp_audio_play_success_async(void)
+{
+    if (!s_audio_ev || !s_spk_ready || s_volume == 0) return ESP_ERR_INVALID_STATE;
+    if (s_state != BSP_AUDIO_STATE_IDLE) return ESP_ERR_INVALID_STATE;
+    xEventGroupSetBits(s_audio_ev, AUDIO_CMD_SUCCESS);
+    return ESP_OK;
+}
+
+esp_err_t bsp_audio_play_woodfish_async(void)
+{
+    if (!s_audio_ev || !s_spk_ready || s_volume == 0) return ESP_ERR_INVALID_STATE;
+    if (s_state != BSP_AUDIO_STATE_IDLE) return ESP_ERR_INVALID_STATE;
+    xEventGroupSetBits(s_audio_ev, AUDIO_CMD_WOODFISH);
+    return ESP_OK;
+}
+
 esp_err_t bsp_audio_play_timer_done_async(void)
 {
     if (!s_audio_ev || !s_spk_ready || s_volume == 0) return ESP_ERR_INVALID_STATE;
@@ -658,4 +968,148 @@ void bsp_audio_get_status(bsp_audio_status_t *out)
     out->mic1_level = s_mic1_lvl;
     out->mic2_level = s_mic2_lvl;
     out->volume = s_volume;
+}
+
+esp_err_t bsp_audio_ai_session_begin(void)
+{
+    if (!s_spk_ready || !s_mic_ready || !s_spk_dev || !s_mic_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_ai_session) {
+        return ESP_OK;
+    }
+    s_ai_session = true;
+    s_state = BSP_AUDIO_STATE_AI_SESSION;
+    s_ai_dc_prev_x = 0;
+    s_ai_dc_prev_y = 0;
+    /* Wait briefly for any in-flight short SFX on audio_worker_task to drain */
+    if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(120)) == pdTRUE) {
+        xSemaphoreGive(s_tx_mux);
+    }
+    if (s_rx_mux && xSemaphoreTake(s_rx_mux, pdMS_TO_TICKS(120)) == pdTRUE) {
+        xSemaphoreGive(s_rx_mux);
+    }
+    ESP_LOGI(TAG, "AI native 48kHz audio session started (zero-pop)");
+    return ESP_OK;
+}
+
+void bsp_audio_ai_flush_silence(void)
+{
+    if (!s_spk_ready || !s_spk_dev) return;
+    if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(80)) == pdTRUE) {
+        memset(s_ai_tx_48k, 0, 480 * 2 * sizeof(int16_t));
+        esp_codec_dev_write(s_spk_dev, s_ai_tx_48k, 480 * 2 * sizeof(int16_t));
+        xSemaphoreGive(s_tx_mux);
+    }
+}
+
+void bsp_audio_ai_session_end(void)
+{
+    if (!s_ai_session) return;
+    bsp_audio_ai_flush_silence();
+    s_ai_session = false;
+    s_state = BSP_AUDIO_STATE_IDLE;
+    s_mic1_lvl = 0;
+    s_mic2_lvl = 0;
+    if (s_audio_ev) {
+        /* Clear any stale SFX triggers queued during AI session (preserve SET_VOL) */
+        xEventGroupClearBits(s_audio_ev,
+                             AUDIO_CMD_CHIME | AUDIO_CMD_REC_REPLAY | AUDIO_CMD_TICK |
+                             AUDIO_CMD_BOUND | AUDIO_CMD_TIMER_DONE | AUDIO_CMD_WOODFISH |
+                             AUDIO_CMD_PRESS | AUDIO_CMD_SUCCESS | AUDIO_CMD_DICE);
+    }
+    ESP_LOGI(TAG, "AI audio session ended -> restored 48kHz SFX");
+}
+
+esp_err_t bsp_audio_ai_read_pcm16k(int16_t *out_mono, size_t samples_16k, uint8_t *out_level_pct)
+{
+    if (!out_mono || samples_16k == 0 || !s_ai_session || !s_mic_ready || !s_mic_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_rx_mux || xSemaphoreTake(s_rx_mux, pdMS_TO_TICKS(150)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    size_t done = 0;
+    int32_t peak = 0;
+    esp_err_t ret = ESP_OK;
+
+    while (done < samples_16k) {
+        size_t chunk_16k = samples_16k - done;
+        if (chunk_16k > 960) chunk_16k = 960;
+        size_t frames_48k = chunk_16k * 3;
+        int bytes_48k = (int)(frames_48k * 2 * sizeof(int16_t));
+
+        int r = esp_codec_dev_read(s_mic_dev, s_ai_rx_48k, bytes_48k);
+        if (r != ESP_CODEC_DEV_OK) {
+            ret = ESP_FAIL;
+            break;
+        }
+
+        /* 3-tap low-pass anti-aliasing decimation [1, 2, 1]/4 from 48kHz MIC1 -> 16kHz mono
+         * + lightweight DC blocker (fc ~12 Hz) for clean SileroVAD & SenseVoice ASR */
+        for (size_t i = 0; i < chunk_16k; i++) {
+            size_t b = i * 3;
+            int32_t m0 = (int32_t)s_ai_rx_48k[(b + 0) * 2];
+            int32_t m1 = (int32_t)s_ai_rx_48k[(b + 1) * 2];
+            int32_t m2 = (int32_t)s_ai_rx_48k[(b + 2) * 2];
+            int32_t x = (m0 + (m1 << 1) + m2) >> 2;
+
+            int32_t y = x - s_ai_dc_prev_x + ((s_ai_dc_prev_y * 254) >> 8);
+            s_ai_dc_prev_x = x;
+            s_ai_dc_prev_y = y;
+
+            if (y > 32767) y = 32767;
+            else if (y < -32768) y = -32768;
+            out_mono[done + i] = (int16_t)y;
+
+            int32_t ay = (y < 0) ? -y : y;
+            if (ay > peak) peak = ay;
+        }
+        done += chunk_16k;
+    }
+
+    xSemaphoreGive(s_rx_mux);
+
+    uint8_t lvl = compute_level_pct(peak);
+    s_mic1_lvl = (lvl > s_mic1_lvl) ? lvl : (uint8_t)((s_mic1_lvl * 2 + lvl) / 3);
+    if (out_level_pct) *out_level_pct = s_mic1_lvl;
+    return ret;
+}
+
+esp_err_t bsp_audio_ai_write_pcm48k_mono(const int16_t *in_mono, size_t samples_48k, uint8_t *out_level_pct)
+{
+    if (!in_mono || samples_48k == 0 || !s_ai_session || !s_spk_ready || !s_spk_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(150)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    size_t done = 0;
+    int32_t peak = 0;
+    esp_err_t ret = ESP_OK;
+
+    while (done < samples_48k) {
+        size_t chunk = samples_48k - done;
+        if (chunk > 2880) chunk = 2880;
+        for (size_t i = 0; i < chunk; i++) {
+            int16_t s = in_mono[done + i];
+            s_ai_tx_48k[i * 2]     = s;
+            s_ai_tx_48k[i * 2 + 1] = s;
+            int32_t a = (s < 0) ? -(int32_t)s : (int32_t)s;
+            if (a > peak) peak = a;
+        }
+        int r = esp_codec_dev_write(s_spk_dev, s_ai_tx_48k, (int)(chunk * 2 * sizeof(int16_t)));
+        if (r != ESP_CODEC_DEV_OK) {
+            ret = ESP_FAIL;
+            break;
+        }
+        done += chunk;
+    }
+
+    xSemaphoreGive(s_tx_mux);
+
+    if (out_level_pct) *out_level_pct = compute_level_pct(peak);
+    return ret;
 }

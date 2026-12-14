@@ -3,6 +3,7 @@
 #include "app_ui_pages.h"
 #include "app_ui_theme.h"
 
+#include "bsp_ai.h"
 #include "bsp_audio.h"
 #include "bsp_display.h"
 #include "bsp_haptic.h"
@@ -14,17 +15,28 @@
 #include <math.h>
 #include <string.h>
 #include <time.h>
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#endif
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
 #include "esp_log.h"
 #include "esp_random.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "lvgl.h"
+#include "extra/libs/qrcode/qrcodegen.h"
+#include "extra/others/snapshot/lv_snapshot.h"
+#include "tactorb_woodfish_img.h"
+#include "tactorb_dice3d.h"
 
 static const char *TAG = "app_ui_pages";
 void app_ui_focus_build(lv_obj_t *parent);
 void app_ui_focus_tick(void);
 void app_ui_focus_cleanup(void);
 bool app_ui_focus_is_running(void);
+bool app_ui_focus_get_live(int *out_remain_sec, bool *out_resting, bool *out_paused);
 void app_ui_wallet_build(lv_obj_t *parent);
 void app_ui_wallet_tick(void);
 void app_ui_wallet_cleanup(void);
@@ -90,12 +102,6 @@ static void orb_no_tap(lv_obj_t *btn)
 }
 
 /* ================= shared widgets ================= */
-
-static void on_back_clicked(lv_event_t *e)
-{
-    (void)e;
-    app_ui_nav_back();
-}
 
 /* Center the title on the dial. Navigation uses gestures. */
 static void page_header(lv_obj_t *parent, const char *title)
@@ -273,7 +279,7 @@ static const char *WDAY_CN[] = { "日", "一", "二", "三", "四", "五", "六"
  * The active face persists in NVS (namespace "ui", key "face").
  */
 
-static const char *FACE_NAMES[3] = { "Orbit Type", "Soft Analog", "Orbit Split" };
+static const char *FACE_NAMES[3] = { "精密刻度", "经典指针", "极简大字" };
 static int s_face = 0;          /* active face index 0..2 */
 static int s_preview_face = 0;  /* face shown in the edit preview */
 static bool s_face_loaded = false;
@@ -324,8 +330,8 @@ typedef struct {
     uint32_t last_sync_seq;
 } face_ctx_t;
 
-static face_ctx_t s_home_ctx;
-static face_ctx_t s_prev_ctx;
+static EXT_RAM_BSS_ATTR face_ctx_t s_home_ctx;
+static EXT_RAM_BSS_ATTR face_ctx_t s_prev_ctx;
 
 static void face_ctx_clear(face_ctx_t *ctx)
 {
@@ -434,9 +440,9 @@ static void build_face_orbit_type(lv_obj_t *parent, face_ctx_t *ctx)
 
     ctx->bat_lbl = lv_label_create(parent);
     lv_label_set_text(ctx->bat_lbl, "--%");
-    lv_obj_set_size(ctx->bat_lbl, 280, 30);
-    lv_obj_set_pos(ctx->bat_lbl, 93, 310);
-    lv_obj_set_style_text_font(ctx->bat_lbl, &tactorb_cn24, 0);
+    lv_obj_set_size(ctx->bat_lbl, 280, 26);
+    lv_obj_set_pos(ctx->bat_lbl, 93, 326);
+    lv_obj_set_style_text_font(ctx->bat_lbl, UI_FONT_CN_CAPTION, 0);
     lv_obj_set_style_text_color(ctx->bat_lbl, th->muted, 0);
     lv_obj_set_style_text_align(ctx->bat_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
@@ -508,17 +514,17 @@ static void build_face_analog(lv_obj_t *parent, face_ctx_t *ctx)
     ctx->hand_pts[0][1].x = 233; ctx->hand_pts[0][1].y = 127;
     ctx->hour_hand = lv_line_create(parent);
     lv_line_set_points(ctx->hour_hand, ctx->hand_pts[0], 2);
-    lv_obj_set_style_line_color(ctx->hour_hand, th->accent, 0);
-    lv_obj_set_style_line_width(ctx->hour_hand, 18, 0);
+    lv_obj_set_style_line_color(ctx->hour_hand, th->label, 0);
+    lv_obj_set_style_line_width(ctx->hour_hand, 16, 0);
     lv_obj_set_style_line_rounded(ctx->hour_hand, true, 0);
     lv_obj_clear_flag(ctx->hour_hand, LV_OBJ_FLAG_CLICKABLE);
 
     ctx->hand_pts[1][0].x = 233; ctx->hand_pts[1][0].y = 233;
-    ctx->hand_pts[1][1].x = 233; ctx->hand_pts[1][1].y = 106;
+    ctx->hand_pts[1][1].x = 233; ctx->hand_pts[1][1].y = 104;
     ctx->min_hand = lv_line_create(parent);
     lv_line_set_points(ctx->min_hand, ctx->hand_pts[1], 2);
     lv_obj_set_style_line_color(ctx->min_hand, th->label, 0);
-    lv_obj_set_style_line_width(ctx->min_hand, 10, 0);
+    lv_obj_set_style_line_width(ctx->min_hand, 9, 0);
     lv_obj_set_style_line_rounded(ctx->min_hand, true, 0);
     lv_obj_clear_flag(ctx->min_hand, LV_OBJ_FLAG_CLICKABLE);
 
@@ -582,7 +588,7 @@ static void build_face_orbit_split(lv_obj_t *parent, face_ctx_t *ctx)
     lv_obj_set_size(ctx->min_lbl, 400, 135);
     lv_obj_set_pos(ctx->min_lbl, 33, 231);
     lv_obj_set_style_text_font(ctx->min_lbl, UI_FONT_DISPLAY_132, 0);
-    lv_obj_set_style_text_color(ctx->min_lbl, th->accent, 0);
+    lv_obj_set_style_text_color(ctx->min_lbl, th->green, 0);
     lv_obj_set_style_text_align(ctx->min_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
     ctx->bat_lbl = lv_label_create(parent);
@@ -774,21 +780,105 @@ static void face_tick(face_ctx_t *ctx, int idx)
     }
 }
 
+/* Live Focus countdown pill (watchOS Live Activity / M3 pill at top of HOME face) */
+static lv_obj_t *s_home_focus_pill = NULL;
+static lv_obj_t *s_home_focus_dot = NULL;
+static lv_obj_t *s_home_focus_lbl = NULL;
+static bool s_home_is_ambient = false;
+
+static void on_home_focus_pill_clicked(lv_event_t *e)
+{
+    (void)e;
+    app_ui_nav_go(APP_UI_PAGE_FOCUS, NULL);
+}
+
+static void tick_home_focus_pill(void)
+{
+    if (!s_home_focus_pill || !s_home_focus_dot || !s_home_focus_lbl) return;
+    int rem = 0;
+    bool resting = false, paused = false;
+    bool show = !s_home_is_ambient && app_ui_focus_get_live(&rem, &resting, &paused);
+    if (!show) {
+        lv_obj_add_flag(s_home_focus_pill, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_clear_flag(s_home_focus_pill, LV_OBJ_FLAG_HIDDEN);
+    uint32_t col = paused ? 0x8E8E93U : (resting ? 0x30D158U : 0xFF9F0AU);
+    lv_obj_set_style_bg_color(s_home_focus_dot, lv_color_hex(col), 0);
+    lv_obj_set_style_border_color(s_home_focus_pill, lv_color_hex(col), 0);
+
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02d:%02d", rem / 60, rem % 60);
+    if (strcmp(lv_label_get_text(s_home_focus_lbl), buf) != 0) {
+        lv_label_set_text(s_home_focus_lbl, buf);
+    }
+}
+
 static void build_home(lv_obj_t *parent)
 {
     face_ensure_loaded();
     face_build(s_face, parent, &s_home_ctx);
     face_tick(&s_home_ctx, s_face);
+
+    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    s_home_focus_pill = lv_btn_create(parent);
+    lv_obj_set_size(s_home_focus_pill, 108, 32);
+    lv_obj_set_pos(s_home_focus_pill, 179, 26);
+    lv_obj_set_style_radius(s_home_focus_pill, 16, 0);
+    lv_obj_set_style_bg_color(s_home_focus_pill, th->surface, 0);
+    lv_obj_set_style_bg_opa(s_home_focus_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_home_focus_pill, 1, 0);
+    lv_obj_set_style_border_opa(s_home_focus_pill, LV_OPA_60, 0);
+    lv_obj_set_style_shadow_width(s_home_focus_pill, 0, 0);
+    lv_obj_set_style_pad_all(s_home_focus_pill, 0, 0);
+    lv_obj_add_flag(s_home_focus_pill, LV_OBJ_FLAG_EVENT_BUBBLE);
+    orb_press_fx(s_home_focus_pill, 12);
+    lv_obj_add_event_cb(s_home_focus_pill, on_home_focus_pill_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_home_focus_pill, LV_OBJ_FLAG_HIDDEN);
+
+    s_home_focus_dot = lv_obj_create(s_home_focus_pill);
+    lv_obj_set_size(s_home_focus_dot, 8, 8);
+    lv_obj_align(s_home_focus_dot, LV_ALIGN_LEFT_MID, 14, 0);
+    lv_obj_set_style_radius(s_home_focus_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(s_home_focus_dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_home_focus_dot, 0, 0);
+    lv_obj_clear_flag(s_home_focus_dot, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    s_home_focus_lbl = lv_label_create(s_home_focus_pill);
+    lv_label_set_text(s_home_focus_lbl, "25:00");
+    lv_obj_set_style_text_font(s_home_focus_lbl, UI_FONT_AUX, 0);
+    lv_obj_set_style_text_color(s_home_focus_lbl, th->label, 0);
+    lv_obj_align(s_home_focus_lbl, LV_ALIGN_LEFT_MID, 30, 0);
+
+    tick_home_focus_pill();
 }
 
 static void tick_home(void)
 {
     face_tick(&s_home_ctx, s_face);
+    tick_home_focus_pill();
 }
 
-/* ================= EDIT (face preview) ================= */
+/* ================= EDIT (Apple Watch face switcher) ================= */
+static lv_obj_t *s_edit_frame = NULL;
 static lv_obj_t *s_edit_prev_cont = NULL;
 static lv_obj_t *s_edit_name_lbl = NULL;
+static lv_obj_t *s_edit_dots[3] = {0};
+
+static void edit_anim_x_cb(void *var, int32_t v)   { lv_obj_set_x((lv_obj_t *)var, (lv_coord_t)v); }
+static void edit_anim_opa_cb(void *var, int32_t v) { lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)v, 0); }
+
+static void edit_refresh_dots(void)
+{
+    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    for (int i = 0; i < 3; i++) {
+        if (!s_edit_dots[i]) continue;
+        bool active = (i == (int)s_preview_face);
+        lv_obj_set_size(s_edit_dots[i], active ? 18 : 6, 6);
+        lv_obj_set_style_bg_color(s_edit_dots[i], active ? th->accent : th->muted, 0);
+        lv_obj_set_style_bg_opa(s_edit_dots[i], active ? LV_OPA_COVER : LV_OPA_50, 0);
+    }
+}
 
 static void edit_rebuild_preview(void)
 {
@@ -799,76 +889,94 @@ static void edit_rebuild_preview(void)
     if (s_edit_name_lbl) {
         lv_label_set_text(s_edit_name_lbl, FACE_NAMES[s_preview_face]);
     }
+    edit_refresh_dots();
 }
 
-static void on_edit_prev_clicked(lv_event_t *e)
+void app_ui_pages_edit_apply(void)
 {
-    (void)e;
-    s_preview_face = (s_preview_face + 2) % 3;
-    edit_rebuild_preview();
-}
-
-static void on_edit_next_clicked(lv_event_t *e)
-{
-    (void)e;
-    s_preview_face = (s_preview_face + 1) % 3;
-    edit_rebuild_preview();
-}
-
-static void on_edit_apply_clicked(lv_event_t *e)
-{
-    (void)e;
+    if (!s_edit_prev_cont) return;
     s_face = s_preview_face;
     face_save();
     bsp_haptic_play_async(HAP_SUCCESS);
+    bsp_audio_play_success_async();
     app_ui_rebuild_home();
-    app_ui_nav_back();
+    app_ui_nav_back_expand();
 }
 
 static void build_edit(lv_obj_t *parent)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
-    page_header(parent, "表盘编辑");
     face_ensure_loaded();
     s_preview_face = s_face;
 
-    s_edit_prev_cont = lv_obj_create(parent);
+    /* Sleek circular preview card bezel centered cleanly */
+    lv_obj_t *frame = lv_obj_create(parent);
+    s_edit_frame = frame;
+    lv_obj_set_size(frame, PREVIEW_SIZE + 16, PREVIEW_SIZE + 16);
+    lv_obj_set_pos(frame, (466 - (PREVIEW_SIZE + 16)) / 2, 80);
+    lv_obj_set_style_radius(frame, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(frame, lv_color_hex(0x0A0A0C), 0);
+    lv_obj_set_style_bg_opa(frame, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(frame, 3, 0);
+    lv_obj_set_style_border_color(frame, th->accent, 0);
+    lv_obj_set_style_border_opa(frame, LV_OPA_90, 0);
+    lv_obj_set_style_shadow_width(frame, 0, 0);
+    lv_obj_set_style_pad_all(frame, 0, 0);
+    lv_obj_clear_flag(frame, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    s_edit_prev_cont = lv_obj_create(frame);
     lv_obj_remove_style_all(s_edit_prev_cont);
     lv_obj_set_size(s_edit_prev_cont, PREVIEW_SIZE, PREVIEW_SIZE);
-    lv_obj_align(s_edit_prev_cont, LV_ALIGN_TOP_MID, 0, 85);
+    lv_obj_center(s_edit_prev_cont);
     lv_obj_clear_flag(s_edit_prev_cont, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
+    /* Face name below preview */
     s_edit_name_lbl = lv_label_create(parent);
-    lv_obj_set_style_text_font(s_edit_name_lbl, UI_FONT_BODY, 0);
+    lv_obj_set_style_text_font(s_edit_name_lbl, UI_FONT_CN_BODY, 0);
     lv_obj_set_style_text_color(s_edit_name_lbl, th->label, 0);
-    lv_obj_align(s_edit_name_lbl, LV_ALIGN_TOP_MID, 0, 325);
-    edit_rebuild_preview();
+    lv_obj_align(s_edit_name_lbl, LV_ALIGN_TOP_MID, 0, 354);
 
-    for (int i = 0; i < 2; i++) {
-        lv_obj_t *button = lv_btn_create(parent);
-        lv_obj_set_size(button, 72, 72);
-        lv_obj_set_pos(button, i ? 364 : 30, 165);
-        lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(button, th->surface, 0);
-        lv_obj_set_style_shadow_width(button, 0, 0);
-        lv_obj_set_style_pad_all(button, 0, 0);
-        lv_obj_add_flag(button, LV_OBJ_FLAG_EVENT_BUBBLE);
-        orb_press_fx(button, 22);
-        lv_obj_add_event_cb(button, i ? on_edit_next_clicked : on_edit_prev_clicked,
-                            LV_EVENT_CLICKED, NULL);
-        lv_obj_t *arrow = lv_label_create(button);
-        lv_label_set_text(arrow, i ? LV_SYMBOL_RIGHT : LV_SYMBOL_LEFT);
-        lv_obj_set_style_text_font(arrow, UI_FONT_BODY, 0);
-        lv_obj_set_style_text_color(arrow, th->label, 0);
-        lv_obj_center(arrow);
+    /* 3 minimal pagination dots */
+    lv_obj_t *dot_row = lv_obj_create(parent);
+    lv_obj_remove_style_all(dot_row);
+    lv_obj_set_size(dot_row, 84, 14);
+    lv_obj_align(dot_row, LV_ALIGN_TOP_MID, 0, 398);
+    lv_obj_set_flex_flow(dot_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(dot_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(dot_row, 8, 0);
+    lv_obj_clear_flag(dot_row, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *d = lv_obj_create(dot_row);
+        lv_obj_set_size(d, 6, 6);
+        lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(d, 0, 0);
+        lv_obj_set_style_pad_all(d, 0, 0);
+        lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        s_edit_dots[i] = d;
     }
 
-    /* Apply (bottom edge capsule). */
-    lv_obj_t *ap = edge_btn_create(parent, "应用表盘", th->accent, th->on_accent, NULL);
-    lv_obj_set_size(ap, 256, 68);
-    lv_obj_set_pos(ap, 105, 363);
-    orb_no_tap(ap);
-    lv_obj_add_event_cb(ap, on_edit_apply_clicked, LV_EVENT_CLICKED, NULL);
+    edit_rebuild_preview();
+
+    /* Fade in only the face name & pagination dots so the circular preview hands off
+     * pixel-for-pixel from the shrunk HOME watch face with zero jump! */
+    lv_anim_t ao;
+    lv_anim_init(&ao);
+    lv_anim_set_var(&ao, s_edit_name_lbl);
+    lv_anim_set_exec_cb(&ao, edit_anim_opa_cb);
+    lv_anim_set_values(&ao, 0, 255);
+    lv_anim_set_time(&ao, 180);
+    lv_anim_set_path_cb(&ao, lv_anim_path_ease_out);
+    lv_anim_start(&ao);
+
+    lv_anim_t ad;
+    lv_anim_init(&ad);
+    lv_anim_set_var(&ad, dot_row);
+    lv_anim_set_exec_cb(&ad, edit_anim_opa_cb);
+    lv_anim_set_values(&ad, 0, 255);
+    lv_anim_set_time(&ad, 180);
+    lv_anim_set_path_cb(&ad, lv_anim_path_ease_out);
+    lv_anim_start(&ad);
 }
 
 static void tick_edit(void)
@@ -881,9 +989,21 @@ void app_ui_pages_edit_swipe(bool next)
     if (!s_edit_prev_cont) return;
     s_preview_face = next ? (s_preview_face + 1) % 3 : (s_preview_face + 2) % 3;
     edit_rebuild_preview();
+    if (s_edit_frame) {
+        int base_x = (466 - (PREVIEW_SIZE + 16)) / 2;
+        lv_anim_del(s_edit_frame, edit_anim_x_cb);
+        lv_anim_t ax;
+        lv_anim_init(&ax);
+        lv_anim_set_var(&ax, s_edit_frame);
+        lv_anim_set_exec_cb(&ax, edit_anim_x_cb);
+        lv_anim_set_values(&ax, base_x + (next ? 48 : -48), base_x);
+        lv_anim_set_time(&ax, 190);
+        lv_anim_set_path_cb(&ax, lv_anim_path_ease_out);
+        lv_anim_start(&ax);
+    }
 }
 
-/* ================= QUICK (control center) ================= */
+/* ================= QUICK (Circular Native Arc Control Dial) ================= */
 
 static lv_obj_t *s_quick_wifi_btn = NULL;
 static lv_obj_t *s_quick_wifi_icon = NULL;
@@ -892,29 +1012,56 @@ static lv_obj_t *s_quick_mute_btn = NULL;
 static lv_obj_t *s_quick_mute_icon = NULL;
 static lv_obj_t *s_quick_mute_sub = NULL;
 static lv_obj_t *s_quick_bright_lbl = NULL;
+static lv_obj_t *s_quick_arc = NULL;
 static uint8_t s_quick_vol_before_mute = 75;
 static int s_quick_last_br_step;
 static int s_quick_last_wifi;
 static int s_quick_last_mute;
+static bool s_quick_arc_armed = false;
+static bool s_quick_arc_locked = false;
+static int16_t s_quick_arc_sx = 0, s_quick_arc_sy = 0;
+static float s_quick_arc_prev_deg = 0.0f;
+static float s_quick_arc_val_f = 80.0f;
 
-/* Keep caption and glyph in one hit target. */
-static lv_obj_t *action_tile(lv_obj_t *parent, int x, int y,
-                             lv_color_t bg, lv_color_t fg,
-                             const char *symbol, const char *caption,
-                             lv_obj_t **icon_out, lv_obj_t **cap_out)
+bool app_ui_pages_quick_arc_active(void)
 {
-    lv_obj_t *cap;
-    lv_obj_t *b = tile_btn_create(parent, x, y, 162, 140, bg, fg,
-                                   caption, NULL, &cap, NULL);
-    lv_obj_align(cap, LV_ALIGN_CENTER, 0, 29);
-    if (cap_out) *cap_out = cap;
-    if (symbol[0]) {
+    return s_quick_arc_armed || s_quick_arc_locked;
+}
+
+/* Pure circular ceramic orb toggle (122x122) for Control Dial & Radial Launcher. */
+static lv_obj_t *radial_orb_btn(lv_obj_t *parent, int x, int y, int sz,
+                                lv_color_t bg, lv_color_t fg,
+                                const char *symbol, const char *caption,
+                                lv_obj_t **icon_out, lv_obj_t **cap_out)
+{
+    lv_obj_t *b = lv_btn_create(parent);
+    lv_obj_set_size(b, sz, sz);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(b, bg, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(b, 0, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_pad_all(b, 0, 0);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_EVENT_BUBBLE);
+    orb_press_fx(b, sz / 2 - 14);
+
+    if (symbol && symbol[0]) {
         lv_obj_t *ic = lv_label_create(b);
         lv_label_set_text(ic, symbol);
         lv_obj_set_style_text_font(ic, UI_FONT_TITLE, 0);
         lv_obj_set_style_text_color(ic, fg, 0);
-        lv_obj_align(ic, LV_ALIGN_CENTER, 0, -19);
+        lv_obj_align(ic, LV_ALIGN_CENTER, 0, -15);
         if (icon_out) *icon_out = ic;
+    }
+
+    if (caption && caption[0]) {
+        lv_obj_t *cap = lv_label_create(b);
+        lv_label_set_text(cap, caption);
+        lv_obj_set_style_text_font(cap, UI_FONT_CN_CAPTION, 0);
+        lv_obj_set_style_text_color(cap, fg, 0);
+        lv_obj_align(cap, LV_ALIGN_CENTER, 0, 22);
+        if (cap_out) *cap_out = cap;
     }
     return b;
 }
@@ -935,16 +1082,15 @@ static void quick_refresh_wifi(void)
     s_quick_last_wifi = wt.state;
     bool active = (wt.state == BSP_WIFI_STATE_CONNECTED || wt.state == BSP_WIFI_STATE_PORTAL);
     lv_obj_set_style_bg_color(s_quick_wifi_btn, active ? th->blue : th->surface, 0);
-    lv_obj_set_style_radius(s_quick_wifi_btn, active ? 70 : 42, 0);
     lv_obj_set_style_text_color(s_quick_wifi_icon, active ? th->on_blue : th->label, 0);
-    const char *cap = (wt.state == BSP_WIFI_STATE_PORTAL) ? "配网热点"
+    const char *cap = (wt.state == BSP_WIFI_STATE_PORTAL) ? "配网中"
                     : (wt.state == BSP_WIFI_STATE_CONNECTED) ? "已连接"
-                    : (wt.state == BSP_WIFI_STATE_CONNECTING) ? "连接中…"
+                    : (wt.state == BSP_WIFI_STATE_CONNECTING) ? "连接中"
                     : "Wi-Fi";
     if (strcmp(lv_label_get_text(s_quick_wifi_sub), cap) != 0) {
         lv_label_set_text(s_quick_wifi_sub, cap);
     }
-    lv_obj_set_style_text_color(s_quick_wifi_sub, active ? th->on_blue : th->label, 0);
+    lv_obj_set_style_text_color(s_quick_wifi_sub, active ? th->on_blue : th->muted, 0);
 }
 
 static void quick_refresh_sound(void)
@@ -955,13 +1101,12 @@ static void quick_refresh_sound(void)
     if (!s_quick_mute_btn || s_quick_last_mute == muted) return;
     s_quick_last_mute = muted;
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
-    lv_color_t fg = muted ? th->on_blue : th->label;
-    lv_obj_set_style_radius(s_quick_mute_btn, muted ? 70 : 42, 0);
-    lv_obj_set_style_bg_color(s_quick_mute_btn, muted ? th->blue : th->surface, 0);
+    lv_color_t fg = muted ? th->on_accent : th->label;
+    lv_obj_set_style_bg_color(s_quick_mute_btn, muted ? th->accent : th->surface, 0);
     lv_label_set_text(s_quick_mute_icon, muted ? LV_SYMBOL_MUTE : LV_SYMBOL_VOLUME_MAX);
     lv_label_set_text(s_quick_mute_sub, muted ? "已静音" : "声音");
     lv_obj_set_style_text_color(s_quick_mute_icon, fg, 0);
-    lv_obj_set_style_text_color(s_quick_mute_sub, fg, 0);
+    lv_obj_set_style_text_color(s_quick_mute_sub, muted ? th->on_accent : th->muted, 0);
 }
 
 static void on_quick_mute_clicked(lv_event_t *e)
@@ -974,24 +1119,92 @@ static void on_quick_mute_clicked(lv_event_t *e)
     quick_refresh_sound();
 }
 
-static void on_quick_brightness(lv_event_t *e)
+static void quick_apply_brightness(int value)
 {
-    int value = lv_slider_get_value(lv_event_get_target(e));
+    value = LV_CLAMP(10, value, 100);
+    if (s_quick_arc) lv_arc_set_value(s_quick_arc, value);
     bsp_display_set_brightness((uint8_t)value);
     app_ui_notify_brightness((uint8_t)value);
 
-    /* Reserve a separate detent for the lower limit, apart from 11-14%. */
-    int step = value == 10 ? 1 : value / 5;
+    int step = (value == 10) ? 1 : value / 5;
     if (step != s_quick_last_br_step) {
         s_quick_last_br_step = step;
         if (value == 10 || value == 100) {
             bsp_haptic_play_async(HAP_CONFIRM);
+            bsp_audio_play_bound_async();
         } else {
             bsp_haptic_play_async(HAP_SELECTION);
+            bsp_audio_play_tick_async();
         }
     }
 
-    lv_label_set_text_fmt(s_quick_bright_lbl, "亮度  %d%%", value);
+    if (s_quick_bright_lbl) {
+        lv_label_set_text_fmt(s_quick_bright_lbl, "%d%%", value);
+    }
+}
+
+/* Conflict-free upper-arch brightness touch arbiter:
+ * - Zero tap-to-jump on PRESSED (must drag >= 10px tangentially on the upper arch!)
+ * - Lower half of the dial (y > 250) is 100% reserved for Swipe-Up to dismiss,
+ *   so closing the panel can NEVER accidentally nudge brightness.
+ * - Uses smooth relative angular delta so brightness glides 1:1 from its current value. */
+static void on_quick_arc_touch(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t *indev = lv_indev_get_act();
+    if (!indev) return;
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+
+    float dx = (float)p.x - 233.0f;
+    float dy = (float)p.y - 233.0f;
+    float r = hypotf(dx, dy);
+
+    if (code == LV_EVENT_PRESSED) {
+        s_quick_arc_locked = false;
+        /* Arm only on upper 3/5 perimeter arch (y <= 280, r >= 130);
+         * middle band (280..312) is a neutral anti-misfire buffer;
+         * bottom 1/3 (y >= 312) is dedicated to Swipe-Up exit. */
+        if (p.y <= 280 && r >= 130.0f) {
+            s_quick_arc_armed = true;
+            s_quick_arc_sx = p.x;
+            s_quick_arc_sy = p.y;
+            s_quick_arc_prev_deg = atan2f(dy, dx) * 57.2957795f;
+            s_quick_arc_val_f = (float)(s_quick_arc ? lv_arc_get_value(s_quick_arc)
+                                                    : bsp_display_get_brightness());
+        } else {
+            s_quick_arc_armed = false;
+        }
+    } else if (code == LV_EVENT_PRESSING) {
+        if (!s_quick_arc_armed && !s_quick_arc_locked) return;
+        int mdx = p.x - s_quick_arc_sx;
+        int mdy = p.y - s_quick_arc_sy;
+        int amdx = mdx < 0 ? -mdx : mdx;
+        int amdy = mdy < 0 ? -mdy : mdy;
+
+        if (!s_quick_arc_locked) {
+            if (amdx < 8 && amdy < 8) return;
+            s_quick_arc_locked = true;
+            s_quick_arc_prev_deg = atan2f(dy, dx) * 57.2957795f;
+            return;
+        }
+
+        if (r < 55.0f) return;
+        float deg = atan2f(dy, dx) * 57.2957795f;
+        float delta = deg - s_quick_arc_prev_deg;
+        if (delta > 180.0f)  delta -= 360.0f;
+        if (delta < -180.0f) delta += 360.0f;
+        s_quick_arc_prev_deg = deg;
+
+        /* 204-deg clockwise sweep across top 3/5 arch = full 90% span (10%..100%) */
+        s_quick_arc_val_f += delta * (90.0f / 192.0f);
+        if (s_quick_arc_val_f < 10.0f)  s_quick_arc_val_f = 10.0f;
+        if (s_quick_arc_val_f > 100.0f) s_quick_arc_val_f = 100.0f;
+        quick_apply_brightness((int)lroundf(s_quick_arc_val_f));
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        s_quick_arc_armed = false;
+        s_quick_arc_locked = false;
+    }
 }
 
 static void tick_quick(void)
@@ -1003,46 +1216,87 @@ static void tick_quick(void)
 static void build_quick(lv_obj_t *parent)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
-    page_header(parent, "控制中心");
-    s_quick_wifi_btn = action_tile(parent, 66, 100, th->surface, th->label,
-                                   LV_SYMBOL_WIFI, "Wi-Fi", &s_quick_wifi_icon, &s_quick_wifi_sub);
-    s_quick_mute_btn = action_tile(parent, 238, 100, th->surface, th->label,
-                                   LV_SYMBOL_VOLUME_MAX, "声音", &s_quick_mute_icon, &s_quick_mute_sub);
+    s_quick_arc_armed = false;
+    s_quick_arc_locked = false;
+
+    int br = bsp_display_get_brightness();
+    br = LV_CLAMP(10, br, 100);
+    s_quick_last_br_step = (br == 10) ? 1 : br / 5;
+    s_quick_arc_val_f = (float)br;
+
+    /* 1. Upper 3/5 perimeter brightness arch (168 deg -> 204 deg sweep, tips at y=278):
+     *    Leaves a 32px neutral anti-misfire buffer (y=280..312) above bottom 1/3 exit! */
+    s_quick_arc = lv_arc_create(parent);
+    lv_obj_set_size(s_quick_arc, 432, 432);
+    lv_obj_set_pos(s_quick_arc, 17, 17);
+    lv_arc_set_rotation(s_quick_arc, 168);
+    lv_arc_set_bg_angles(s_quick_arc, 0, 204);
+    lv_arc_set_range(s_quick_arc, 10, 100);
+    lv_arc_set_value(s_quick_arc, br);
+    lv_obj_set_style_arc_width(s_quick_arc, 22, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_quick_arc, th->surface, LV_PART_MAIN);
+    lv_obj_set_style_arc_rounded(s_quick_arc, true, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_quick_arc, 22, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_quick_arc, th->accent, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(s_quick_arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_quick_arc, th->label, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(s_quick_arc, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(s_quick_arc, 4, LV_PART_KNOB);
+    lv_obj_set_style_border_width(s_quick_arc, 4, LV_PART_KNOB);
+    lv_obj_set_style_border_color(s_quick_arc, th->bg, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(s_quick_arc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_quick_arc, 0, 0);
+    lv_obj_clear_flag(s_quick_arc, LV_OBJ_FLAG_CLICKABLE);
+
+    /* Dedicated upper-3/5 touch layer (y=0..284, stops cleanly above 32px neutral buffer) */
+    lv_obj_t *arc_hit = lv_obj_create(parent);
+    lv_obj_remove_style_all(arc_hit);
+    lv_obj_set_size(arc_hit, 466, 284);
+    lv_obj_set_pos(arc_hit, 0, 0);
+    lv_obj_add_flag(arc_hit, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_clear_flag(arc_hit, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(arc_hit, on_quick_arc_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(arc_hit, on_quick_arc_touch, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(arc_hit, on_quick_arc_touch, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(arc_hit, on_quick_arc_touch, LV_EVENT_PRESS_LOST, NULL);
+
+    /* 2. Center focal readout: giant 48px brightness value + quiet caption */
+    s_quick_bright_lbl = lv_label_create(parent);
+    lv_obj_set_style_text_font(s_quick_bright_lbl, UI_FONT_TIME, 0);
+    lv_obj_set_style_text_color(s_quick_bright_lbl, th->label, 0);
+    lv_label_set_text_fmt(s_quick_bright_lbl, "%d%%", br);
+    lv_obj_align(s_quick_bright_lbl, LV_ALIGN_TOP_MID, 0, 96);
+    lv_obj_clear_flag(s_quick_bright_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *cap = lv_label_create(parent);
+    lv_label_set_text(cap, "屏幕亮度");
+    lv_obj_set_style_text_font(cap, UI_FONT_CN_CAPTION, 0);
+    lv_obj_set_style_text_color(cap, th->muted, 0);
+    lv_obj_align(cap, LV_ALIGN_TOP_MID, 0, 152);
+    lv_obj_clear_flag(cap, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 3. Twin ceramic circular quick orbs cleanly centered above the bottom 1/3 exit zone */
+    s_quick_wifi_btn = radial_orb_btn(parent, 104, 198, 118, th->surface, th->label,
+                                      LV_SYMBOL_WIFI, "Wi-Fi", &s_quick_wifi_icon, &s_quick_wifi_sub);
+    s_quick_mute_btn = radial_orb_btn(parent, 244, 198, 118, th->surface, th->label,
+                                      LV_SYMBOL_VOLUME_MAX, "声音", &s_quick_mute_icon, &s_quick_mute_sub);
     lv_obj_add_event_cb(s_quick_wifi_btn, on_quick_wifi_clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(s_quick_mute_btn, on_quick_mute_clicked, LV_EVENT_CLICKED, NULL);
     s_quick_last_wifi = s_quick_last_mute = -1;
     tick_quick();
 
-    int br = bsp_display_get_brightness();
-    br = LV_CLAMP(10, br, 100);
-    s_quick_last_br_step = br == 10 ? 1 : br / 5;
-    s_quick_bright_lbl = lv_label_create(parent);
-    lv_obj_set_style_text_font(s_quick_bright_lbl, UI_FONT_CN_BODY, 0);
-    lv_obj_set_style_text_color(s_quick_bright_lbl, th->label, 0);
-    lv_label_set_text_fmt(s_quick_bright_lbl, "亮度  %d%%", br);
-    lv_obj_align(s_quick_bright_lbl, LV_ALIGN_TOP_MID, 0, 265);
-
-    lv_obj_t *slider = lv_slider_create(parent);
-    lv_obj_remove_style_all(slider);
-    lv_obj_set_pos(slider, 86, 318);
-    lv_obj_set_size(slider, 294, 48);
-    lv_obj_set_ext_click_area(slider, 16);
-    lv_obj_add_flag(slider, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_slider_set_range(slider, 10, 100);
-    lv_slider_set_value(slider, br, LV_ANIM_OFF);
-    const lv_style_selector_t parts[] = { LV_PART_MAIN, LV_PART_INDICATOR, LV_PART_KNOB };
-    const lv_color_t colors[] = { th->surface, th->yellow, th->label };
-    for (int i = 0; i < 3; i++) {
-        lv_obj_set_style_radius(slider, LV_RADIUS_CIRCLE, parts[i]);
-        lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, parts[i]);
-        lv_obj_set_style_bg_color(slider, colors[i], parts[i]);
-    }
-    lv_obj_set_style_border_color(slider, th->bg, LV_PART_KNOB);
-    lv_obj_set_style_border_width(slider, 4, LV_PART_KNOB);
-    lv_obj_add_event_cb(slider, on_quick_brightness, LV_EVENT_VALUE_CHANGED, NULL);
+    /* 4. Subtle bottom grabber hinting unobstructed upward swipe back to HOME */
+    lv_obj_t *bar = lv_obj_create(parent);
+    lv_obj_set_size(bar, 48, 5);
+    lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -28);
+    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(bar, th->separator, 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 }
 
-/* ================= LAUNCHER (app center) ================= */
+/* ================= LAUNCHER (Circular 4-Orb Radial Launcher) ================= */
 
 typedef struct {
     const char *name;
@@ -1075,54 +1329,99 @@ static lv_obj_t *icon_shape(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     return o;
 }
+
 static void launcher_vector_icon(lv_obj_t *orb, int kind, lv_color_t fg)
 {
     lv_obj_t *canvas = icon_shape(orb, 0, 0, 48, 48, 0, fg, false);
     lv_obj_set_style_bg_opa(canvas, LV_OPA_TRANSP, 0);
-    lv_obj_align(canvas, LV_ALIGN_CENTER, 0, -19);
-    if (kind == 1) { /* wallet */
-        icon_shape(canvas, 4, 10, 40, 29, 6, fg, true);
-        icon_shape(canvas, 6, 17, 36, 3, 1, fg, false);
-        icon_shape(canvas, 29, 25, 10, 3, 1, fg, false);
-    } else if (kind == 2) { /* clock */
+    lv_obj_align(canvas, LV_ALIGN_CENTER, 0, -16);
+    if (kind == 1) { /* Fidget Dial (concentric crown + precision index pip) */
         icon_shape(canvas, 5, 5, 38, 38, LV_RADIUS_CIRCLE, fg, true);
-        icon_shape(canvas, 22, 12, 3, 14, 1, fg, false);
-        icon_shape(canvas, 23, 23, 10, 3, 1, fg, false);
-    } else { /* dice */
-        icon_shape(canvas, 5, 5, 38, 38, 8, fg, true);
+        icon_shape(canvas, 17, 17, 14, 14, LV_RADIUS_CIRCLE, fg, true);
+        icon_shape(canvas, 21, 9, 6, 6, LV_RADIUS_CIRCLE, fg, false);
+    } else if (kind == 2) { /* Wooden Fish (teardrop body + mouth slit + mallet pip) */
+        icon_shape(canvas, 6, 15, 36, 26, 13, fg, true);
+        icon_shape(canvas, 18, 26, 18, 4, 2, fg, false);
+        icon_shape(canvas, 28, 6, 8, 8, LV_RADIUS_CIRCLE, fg, false);
+    } else { /* Ivory Die (3-pip diagonal) */
+        icon_shape(canvas, 5, 5, 38, 38, 9, fg, true);
         icon_shape(canvas, 13, 13, 5, 5, LV_RADIUS_CIRCLE, fg, false);
-        icon_shape(canvas, 22, 22, 5, 5, LV_RADIUS_CIRCLE, fg, false);
-        icon_shape(canvas, 31, 31, 5, 5, LV_RADIUS_CIRCLE, fg, false);
+        icon_shape(canvas, 21, 21, 6, 6, LV_RADIUS_CIRCLE, fg, false);
+        icon_shape(canvas, 30, 30, 5, 5, LV_RADIUS_CIRCLE, fg, false);
     }
 }
 
 static void build_launcher(lv_obj_t *parent)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
-    page_header(parent, "应用中心");
 
-    static launcher_entry_t entries[6];
-    entries[0] = (launcher_entry_t){ "卡包", "", APP_UI_PAGE_WALLET, NULL, th->green, th->on_green };
-    entries[1] = (launcher_entry_t){ "专注", "", APP_UI_PAGE_FOCUS, NULL, th->accent, th->on_accent };
-    entries[2] = (launcher_entry_t){ "玩具", "", APP_UI_PAGE_TOYS, NULL, th->surface, th->label };
+    /* Subtle top grabber hinting downward swipe back to HOME */
+    lv_obj_t *bar = lv_obj_create(parent);
+    lv_obj_set_size(bar, 48, 5);
+    lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 26);
+    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(bar, th->separator, 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 4 radial ceramic orbs: 1-step access to Fidget Dial, Wooden Fish, Die, Settings */
+    static launcher_entry_t entries[4];
+    entries[0] = (launcher_entry_t){ "棘轮", "", APP_UI_PAGE_STUB, "棘轮", th->pink, th->on_pink };
+    entries[1] = (launcher_entry_t){ "木鱼", "", APP_UI_PAGE_STUB, "木鱼", th->accent, th->on_accent };
+    entries[2] = (launcher_entry_t){ "骰子", "", APP_UI_PAGE_STUB, "骰子", th->green, th->on_green };
     entries[3] = (launcher_entry_t){ "设置", LV_SYMBOL_SETTINGS, APP_UI_PAGE_SETTINGS, NULL, th->surface, th->label };
+
+    static const int16_t ox[4] = { 76, 252,  76, 252 };
+    static const int16_t oy[4] = { 76,  76, 252, 252 };
     for (int i = 0; i < 4; i++) {
         launcher_entry_t *en = &entries[i];
-        lv_obj_t *b = action_tile(parent, 66 + (i % 2) * 172, 96 + (i / 2) * 150,
-                                  en->fill, en->fg, en->symbol, en->name, NULL, NULL);
-        if (i == 1) lv_obj_set_style_radius(b, 70, 0);
+        lv_obj_t *b = radial_orb_btn(parent, ox[i], oy[i], 138,
+                                     en->fill, en->fg, en->symbol, en->name, NULL, NULL);
+        if (i == 3) {
+            lv_obj_set_style_border_width(b, 1, 0);
+            lv_obj_set_style_border_color(b, th->separator, 0);
+        }
         if (i < 3) launcher_vector_icon(b, i + 1, en->fg);
         lv_obj_add_event_cb(b, on_launcher_clicked, LV_EVENT_CLICKED, en);
     }
-#if TACTORB_SHOW_WIP
-    entries[4] = (launcher_entry_t){ "AI", "", APP_UI_PAGE_AI, NULL, th->surface, th->label };
-    entries[5] = (launcher_entry_t){ "工具", "", APP_UI_PAGE_TOOLS, NULL, th->surface, th->label };
-    for (int i = 4; i < 6; i++) {
-        lv_obj_t *b = tile_btn_create(parent, 140 + (i - 4) * 98, 392, 88, 52,
-                                      th->surface, th->label, entries[i].name, NULL, NULL, NULL);
-        lv_obj_add_event_cb(b, on_launcher_clicked, LV_EVENT_CLICKED, &entries[i]);
+
+    /* Glowing center Mist Lavender AI Orb uniting the 4 radial orbs (111px diagonal clearance) */
+    static launcher_entry_t ai_entry;
+    ai_entry = (launcher_entry_t){ "小智", "", APP_UI_PAGE_AI, NULL, th->pink, th->on_pink };
+    lv_obj_t *hub = lv_btn_create(parent);
+    lv_obj_set_size(hub, 96, 96);
+    lv_obj_center(hub);
+    lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(hub, th->pink, 0);
+    lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(hub, 4, 0);
+    lv_obj_set_style_border_color(hub, th->bg, 0);
+    lv_obj_set_style_shadow_width(hub, 0, 0);
+    lv_obj_set_style_pad_all(hub, 0, 0);
+    lv_obj_add_flag(hub, LV_OBJ_FLAG_EVENT_BUBBLE);
+    orb_press_fx(hub, 36);
+    lv_obj_add_event_cb(hub, on_launcher_clicked, LV_EVENT_CLICKED, &ai_entry);
+
+    /* Minimalist 3-bar acoustic wave emblem + "小智" caption */
+    static const int8_t bx[3] = { -11, 0, 11 };
+    static const int8_t bh[3] = { 12, 22, 12 };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *wv = lv_obj_create(hub);
+        lv_obj_set_size(wv, 5, bh[i]);
+        lv_obj_align(wv, LV_ALIGN_CENTER, bx[i], -12);
+        lv_obj_set_style_radius(wv, 3, 0);
+        lv_obj_set_style_bg_color(wv, th->on_pink, 0);
+        lv_obj_set_style_bg_opa(wv, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(wv, 0, 0);
+        lv_obj_clear_flag(wv, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     }
-#endif
+    lv_obj_t *hub_lbl = lv_label_create(hub);
+    lv_label_set_text(hub_lbl, "小智");
+    lv_obj_set_style_text_font(hub_lbl, UI_FONT_CN_CAPTION, 0);
+    lv_obj_set_style_text_color(hub_lbl, th->on_pink, 0);
+    lv_obj_align(hub_lbl, LV_ALIGN_CENTER, 0, 18);
+    lv_obj_clear_flag(hub_lbl, LV_OBJ_FLAG_CLICKABLE);
 }
 
 /* V6 home swipe-left overview using chord-constrained info rows and real state. */
@@ -1140,9 +1439,11 @@ static void build_glance(lv_obj_t *parent)
     bsp_nfc_status_t st = {0};
     bsp_nfc_get_status(&st);
     const char *card_title = st.mode == BSP_NFC_MODE_CARD2 ? "门禁卡 2" :
-                             st.mode == BSP_NFC_MODE_CARD1 ? "门禁卡 1" : "卡包";
+                             st.mode == BSP_NFC_MODE_CARD1 ? "门禁卡 1" :
+                             st.mode == BSP_NFC_MODE_CE    ? "碰一碰分享" : "卡包";
     const char *card_sub = (st.mode == BSP_NFC_MODE_CARD1 || st.mode == BSP_NFC_MODE_CARD2)
-                           ? "当前已选择" : nfc_mode_name(st.mode);
+                           ? "使用中"
+                           : (st.mode == BSP_NFC_MODE_CE ? "已开启" : nfc_mode_name(st.mode));
     row = info_row_create(parent, 182, card_title, card_sub, false, NULL);
     lv_obj_add_event_cb(row, glance_wallet, LV_EVENT_CLICKED, NULL);
 
@@ -1194,50 +1495,222 @@ static void build_toys(lv_obj_t *parent)
 
 /* ================= WALLET (implemented in app_ui_wallet.c) ================= */
 
-/* ================= AI (standby shell, P0) ================= */
+/* ================= AI (Interactive XiaoZhi Voice & MCP Companion Orb) ================= */
 
+static bool s_ai_page_open = false;
+static lv_obj_t *s_ai_state_lbl = NULL;
 static lv_obj_t *s_ai_notice_lbl = NULL;
+static lv_obj_t *s_ai_code_lbl = NULL;
+static lv_obj_t *s_ai_halo = NULL;
+static lv_obj_t *s_ai_orb = NULL;
+static lv_obj_t *s_ai_bars[5] = {0};
+static bsp_ai_state_t s_ai_last_state = BSP_AI_STATE_IDLE;
+static bsp_ai_emotion_t s_ai_last_emo = BSP_AI_EMO_NEUTRAL;
+static uint32_t s_ai_last_text_seq = 0;
+
+static void on_ai_orb_clicked(lv_event_t *e)
+{
+    (void)e;
+    app_ui_notify_activity();
+    bsp_haptic_play_async(HAP_SELECTION);
+    bsp_ai_toggle_listen();
+}
+
+static lv_color_t ai_accent_color(const app_ui_theme_t *th, bsp_ai_state_t st, bsp_ai_emotion_t emo)
+{
+    switch (st) {
+    case BSP_AI_STATE_LISTENING:  return th->green;
+    case BSP_AI_STATE_THINKING:   return th->blue;
+    case BSP_AI_STATE_ACTIVATING: return th->yellow;
+    case BSP_AI_STATE_ERROR:      return lv_color_hex(0xE88282);
+    case BSP_AI_STATE_SPEAKING:
+        switch (emo) {
+        case BSP_AI_EMO_HAPPY:
+        case BSP_AI_EMO_LOVING:    return th->accent;
+        case BSP_AI_EMO_SURPRISED: return th->yellow;
+        case BSP_AI_EMO_THINKING:  return th->blue;
+        case BSP_AI_EMO_SAD:
+        case BSP_AI_EMO_ANGRY:     return lv_color_hex(0xF09B9B);
+        default:                   return th->pink;
+        }
+    default:
+        return th->pink;
+    }
+}
+
+static const char *ai_state_title(bsp_ai_state_t st)
+{
+    switch (st) {
+    case BSP_AI_STATE_CONNECTING: return "连接中…";
+    case BSP_AI_STATE_ACTIVATING: return "设备绑定";
+    case BSP_AI_STATE_READY:      return "小智待命";
+    case BSP_AI_STATE_LISTENING:  return "正在聆听";
+    case BSP_AI_STATE_THINKING:   return "思考中…";
+    case BSP_AI_STATE_SPEAKING:   return "小智回答中";
+    case BSP_AI_STATE_ERROR:      return "暂未连接";
+    default:                      return "小智助手";
+    }
+}
+
+static void tick_ai(void)
+{
+    if (!s_ai_orb || !s_ai_bars[0]) return;
+    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    bsp_ai_status_t st = {0};
+    bsp_ai_get_status(&st);
+
+    /* 1. Update accent color & status header when state/emotion changes */
+    if (st.state != s_ai_last_state || st.emotion != s_ai_last_emo) {
+        s_ai_last_state = st.state;
+        s_ai_last_emo = st.emotion;
+        lv_color_t col = ai_accent_color(th, st.state, st.emotion);
+        lv_obj_set_style_bg_color(s_ai_orb, col, 0);
+        if (s_ai_halo) {
+            lv_obj_set_style_bg_color(s_ai_halo, col, 0);
+            lv_obj_set_style_border_color(s_ai_halo, col, 0);
+        }
+        if (s_ai_state_lbl) {
+            lv_label_set_text(s_ai_state_lbl, ai_state_title(st.state));
+            lv_obj_set_style_text_color(s_ai_state_lbl, col, 0);
+        }
+        if (s_ai_code_lbl) {
+            if (st.state == BSP_AI_STATE_ACTIVATING && st.activation_code[0]) {
+                lv_label_set_text(s_ai_code_lbl, st.activation_code);
+                lv_obj_clear_flag(s_ai_code_lbl, LV_OBJ_FLAG_HIDDEN);
+                for (int i = 0; i < 5; i++) lv_obj_add_flag(s_ai_bars[i], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_ai_code_lbl, LV_OBJ_FLAG_HIDDEN);
+                for (int i = 0; i < 5; i++) lv_obj_clear_flag(s_ai_bars[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
+    /* 2. Update 2-line live Chinese subtitle when new ASR/TTS text arrives */
+    if (s_ai_notice_lbl && st.text_seq != s_ai_last_text_seq) {
+        s_ai_last_text_seq = st.text_seq;
+        lv_label_set_text(s_ai_notice_lbl, st.subtitle[0] ? st.subtitle : "轻点光球开始说话");
+    }
+
+    /* 3. Real-time acoustic 5-bar waveform & concentric halo breathing */
+    uint32_t ms = lv_tick_get();
+    float phase = (float)ms * 0.006f;
+    bool live_audio = (st.state == BSP_AI_STATE_LISTENING || st.state == BSP_AI_STATE_SPEAKING);
+    int amp = live_audio ? (int)st.audio_level : 0;
+
+    if (s_ai_halo) {
+        int breath = (int)(sinf(phase) * (st.state == BSP_AI_STATE_THINKING ? 14.0f : 7.0f));
+        int halo_sz = 186 + breath + (amp * 36) / 100;
+        if (halo_sz < 174) halo_sz = 174;
+        if (halo_sz > 236) halo_sz = 236;
+        lv_obj_set_size(s_ai_halo, (lv_coord_t)halo_sz, (lv_coord_t)halo_sz);
+        lv_obj_align(s_ai_halo, LV_ALIGN_CENTER, 0, -34);
+    }
+
+    static const int base_h[5] = { 16, 28, 40, 28, 16 };
+    for (int i = 0; i < 5; i++) {
+        if (!s_ai_bars[i]) continue;
+        float speed = (st.state == BSP_AI_STATE_THINKING) ? 1.8f : 1.0f;
+        int wave = (int)(sinf(phase * speed + (float)i * 0.95f) * (live_audio ? 7.0f : 4.5f));
+        int boost = (i == 2) ? ((amp * 34) / 100)
+                  : ((i == 1 || i == 3) ? ((amp * 24) / 100) : ((amp * 14) / 100));
+        int h = base_h[i] + wave + boost;
+        if (st.state == BSP_AI_STATE_ERROR) h = 10;
+        if (h < 10) h = 10;
+        if (h > 68) h = 68;
+        lv_obj_set_size(s_ai_bars[i], 9, (lv_coord_t)h);
+        lv_obj_set_y(s_ai_bars[i], (lv_coord_t)(66 - h / 2));
+    }
+}
 
 static void build_ai(lv_obj_t *parent)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
-    lv_obj_t *sheet = lv_obj_create(parent);
-    lv_obj_set_pos(sheet, 0, 220); lv_obj_set_size(sheet, 466, 260);
-    lv_obj_set_style_radius(sheet, 110, 0);
-    lv_obj_set_style_bg_color(sheet, lv_color_hex(0x191820), 0);
-    lv_obj_set_style_bg_opa(sheet, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(sheet, 0, 0);
-    lv_obj_set_style_pad_all(sheet, 0, 0);
-    lv_obj_clear_flag(sheet, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *orb = lv_obj_create(parent);
-    lv_obj_set_pos(orb, 180, 245); lv_obj_set_size(orb, 106, 86);
-    lv_obj_set_style_radius(orb, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(orb, th->accent, 0);
-    lv_obj_set_style_border_width(orb, 0, 0);
-    lv_obj_clear_flag(orb, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    static const int heights[7] = {14, 20, 27, 33, 27, 20, 14};
-    for (int i = 0; i < 7; i++) {
-        lv_obj_t *bar = lv_obj_create(parent);
-        lv_obj_set_size(bar, 8, heights[i]);
-        lv_obj_set_pos(bar, 192 + i * 12, 288 - heights[i] / 2);
-        lv_obj_set_style_radius(bar, 4, 0);
-        lv_obj_set_style_bg_color(bar, th->on_accent, 0);
+    s_ai_page_open = true;
+    s_ai_last_state = (bsp_ai_state_t)(-1);
+    s_ai_last_emo = BSP_AI_EMO_NEUTRAL;
+    s_ai_last_text_seq = 0xFFFFFFFFU;
+
+    /* Top state title */
+    s_ai_state_lbl = lv_label_create(parent);
+    lv_label_set_text(s_ai_state_lbl, "连接中…");
+    lv_obj_set_width(s_ai_state_lbl, 240);
+    lv_obj_set_style_text_font(s_ai_state_lbl, UI_FONT_CN_BODY, 0);
+    lv_obj_set_style_text_color(s_ai_state_lbl, th->pink, 0);
+    lv_obj_set_style_text_align(s_ai_state_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_ai_state_lbl, LV_ALIGN_TOP_MID, 0, 40);
+    lv_obj_clear_flag(s_ai_state_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    /* Centered concentric breathing halo */
+    s_ai_halo = lv_obj_create(parent);
+    lv_obj_set_size(s_ai_halo, 192, 192);
+    lv_obj_align(s_ai_halo, LV_ALIGN_CENTER, 0, -34);
+    lv_obj_set_style_radius(s_ai_halo, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_ai_halo, th->pink, 0);
+    lv_obj_set_style_bg_opa(s_ai_halo, LV_OPA_20, 0);
+    lv_obj_set_style_border_width(s_ai_halo, 2, 0);
+    lv_obj_set_style_border_color(s_ai_halo, th->pink, 0);
+    lv_obj_set_style_border_opa(s_ai_halo, LV_OPA_50, 0);
+    lv_obj_set_style_shadow_width(s_ai_halo, 0, 0);
+    lv_obj_clear_flag(s_ai_halo, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Interactive glowing acoustic orb button (tap to listen / finish / barge-in / retry) */
+    s_ai_orb = lv_btn_create(parent);
+    lv_obj_set_size(s_ai_orb, 132, 132);
+    lv_obj_align(s_ai_orb, LV_ALIGN_CENTER, 0, -34);
+    lv_obj_set_style_radius(s_ai_orb, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_ai_orb, th->pink, 0);
+    lv_obj_set_style_bg_opa(s_ai_orb, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ai_orb, 0, 0);
+    lv_obj_set_style_shadow_width(s_ai_orb, 0, 0);
+    lv_obj_set_style_pad_all(s_ai_orb, 0, 0);
+    lv_obj_add_flag(s_ai_orb, LV_OBJ_FLAG_EVENT_BUBBLE);
+    orb_press_fx(s_ai_orb, 52);
+    orb_no_tap(s_ai_orb);
+    lv_obj_add_event_cb(s_ai_orb, on_ai_orb_clicked, LV_EVENT_CLICKED, NULL);
+
+    static const int heights[5] = { 16, 28, 40, 28, 16 };
+    for (int i = 0; i < 5; i++) {
+        lv_obj_t *bar = lv_obj_create(s_ai_orb);
+        lv_obj_set_size(bar, 9, heights[i]);
+        lv_obj_set_pos(bar, 24 + i * 19, 66 - heights[i] / 2);
+        lv_obj_set_style_radius(bar, 5, 0);
+        lv_obj_set_style_bg_color(bar, th->on_pink, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(bar, 0, 0);
         lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        s_ai_bars[i] = bar;
     }
-    lv_obj_t *state = lv_label_create(parent);
-    lv_label_set_text(state, "语音未连接");
-    lv_obj_set_style_text_font(state, &tactorb_cn24, 0);
-    lv_obj_set_style_text_color(state, th->label, 0);
-    lv_obj_align(state, LV_ALIGN_TOP_MID, 0, 340);
+
+    /* Hidden 6-digit activation code label inside orb (shown only if server requires binding) */
+    s_ai_code_lbl = lv_label_create(s_ai_orb);
+    lv_label_set_text(s_ai_code_lbl, "");
+    lv_obj_set_style_text_font(s_ai_code_lbl, UI_FONT_AUX, 0);
+    lv_obj_set_style_text_color(s_ai_code_lbl, th->on_pink, 0);
+    lv_obj_center(s_ai_code_lbl);
+    lv_obj_add_flag(s_ai_code_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_ai_code_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    /* Live 2-line Chinese subtitle area (full GB2312 tactorb_cn24) */
     s_ai_notice_lbl = lv_label_create(parent);
-    lv_label_set_text(s_ai_notice_lbl, "TACTORB AI · MIC OFF");
-    lv_obj_set_style_text_font(s_ai_notice_lbl, &tactorb_cn24, 0);
-    lv_obj_set_style_text_color(s_ai_notice_lbl, th->muted, 0);
-    lv_obj_align(s_ai_notice_lbl, LV_ALIGN_TOP_MID, 0, 368);
-    lv_obj_t *close = tile_btn_create(parent, 181, 400, 104, 44,
-                                       th->surface, th->label, "结束", NULL, NULL, NULL);
-    lv_obj_add_event_cb(close, on_back_clicked, LV_EVENT_CLICKED, NULL);
+    lv_label_set_text(s_ai_notice_lbl, "正在连接小智…");
+    lv_obj_set_size(s_ai_notice_lbl, 332, 66);
+    lv_label_set_long_mode(s_ai_notice_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(s_ai_notice_lbl, UI_FONT_CN_BODY, 0);
+    lv_obj_set_style_text_color(s_ai_notice_lbl, th->label, 0);
+    lv_obj_set_style_text_align(s_ai_notice_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_line_space(s_ai_notice_lbl, 6, 0);
+    lv_obj_align(s_ai_notice_lbl, LV_ALIGN_TOP_MID, 0, 314);
+    lv_obj_clear_flag(s_ai_notice_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *hint = lv_label_create(parent);
+    lv_label_set_text(hint, "轻点光球说话或打断 · 下滑退出");
+    lv_obj_set_style_text_font(hint, UI_FONT_CN_CAPTION, 0);
+    lv_obj_set_style_text_color(hint, th->muted, 0);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 392);
+    lv_obj_clear_flag(hint, LV_OBJ_FLAG_CLICKABLE);
+
+    bsp_ai_enter();
+    tick_ai();
 }
 
 /* ================= SETTINGS (V6 chord-constrained layout) ================= */
@@ -1263,13 +1736,20 @@ static void on_settings_haptics_clicked(lv_event_t *e)
     else app_ui_nav_go(APP_UI_PAGE_DIAG, "lra");
 }
 
-static void on_settings_diag_clicked(lv_event_t *e)
+static void on_settings_about_clicked(lv_event_t *e)
 {
     (void)e;
-    app_ui_nav_go(APP_UI_PAGE_DIAG, NULL);
+    app_ui_nav_go(APP_UI_PAGE_STUB, "关于设备");
 }
 
 static lv_obj_t *s_haptic_detail;
+
+static const char *haptic_preset_name(uint8_t gain)
+{
+    if (gain <= 48) return "轻柔";
+    if (gain <= 74) return "标准";
+    return "强劲";
+}
 
 static void tick_haptic_detail(void)
 {
@@ -1277,10 +1757,9 @@ static void tick_haptic_detail(void)
     bsp_haptic_status_t hs;
     bsp_haptic_get_status(&hs);
     char buf[48];
-    if (hs.checking) snprintf(buf, sizeof(buf), "测试中");
-    else if (!hs.ready || hs.fault_locked) snprintf(buf, sizeof(buf), "已停用 · 硬件诊断");
-    else if (hs.f0_valid) snprintf(buf, sizeof(buf), "F0 %uHz · 效果测试", (unsigned)hs.f0_hz);
-    else snprintf(buf, sizeof(buf), "效果测试");
+    if (hs.checking) snprintf(buf, sizeof(buf), "检测中");
+    else if (!hs.ready || hs.fault_locked) snprintf(buf, sizeof(buf), "已停用 · 轻点排查");
+    else snprintf(buf, sizeof(buf), "%s · Taptic 引擎", haptic_preset_name(hs.gain_pct));
     if (strcmp(lv_label_get_text(s_haptic_detail), buf)) lv_label_set_text(s_haptic_detail, buf);
 }
 
@@ -1299,48 +1778,676 @@ static void build_settings(lv_obj_t *parent)
     tick_haptic_detail();
     lv_obj_add_event_cb(hap, on_settings_haptics_clicked, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *diag = tile_btn_create(parent, 113, 358, 240, 64,
-                                     th->surface, th->muted, "硬件诊断", NULL, NULL, NULL);
-    lv_obj_add_event_cb(diag, on_settings_diag_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *about = tile_btn_create(parent, 113, 358, 240, 64,
+                                      th->surface, th->muted, "关于设备", NULL, NULL, NULL);
+    lv_obj_add_event_cb(about, on_settings_about_clicked, LV_EVENT_CLICKED, NULL);
 }
+
+/* ---- Settings -> Haptic Presets & About (5-tap hidden Diagnostics) ---- */
+static lv_obj_t *s_hap_preset_btns[3] = { NULL, NULL, NULL };
+static lv_obj_t *s_hap_preset_lbls[3] = { NULL, NULL, NULL };
+static uint8_t s_about_taps = 0;
+static lv_obj_t *s_about_hint = NULL;
+
+static void refresh_haptic_preset_ui(void)
+{
+    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    bsp_haptic_status_t hs = {0};
+    bsp_haptic_get_status(&hs);
+    int active = (hs.gain_pct <= 48) ? 0 : (hs.gain_pct <= 74) ? 1 : 2;
+    for (int i = 0; i < 3; i++) {
+        if (!s_hap_preset_btns[i]) continue;
+        bool on = (i == active);
+        lv_obj_set_style_bg_color(s_hap_preset_btns[i], on ? th->yellow : th->surface, 0);
+        if (s_hap_preset_lbls[i]) {
+            lv_obj_set_style_text_color(s_hap_preset_lbls[i], on ? th->on_yellow : th->label, 0);
+        }
+    }
+}
+
+static void on_hap_preset_clicked(lv_event_t *e)
+{
+    static const uint8_t s_gains[3] = { 42, 64, 88 };
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || idx > 2) return;
+    bsp_haptic_set_gain(s_gains[idx]);
+    refresh_haptic_preset_ui();
+    bsp_haptic_play_async(BSP_HAPTIC_CLICK);
+    bsp_audio_play_tick_async();
+}
+
+static void on_haptic_test_success(lv_event_t *e)
+{
+    (void)e;
+    bsp_haptic_play_async(HAP_SUCCESS);
+    bsp_audio_play_success_async();
+}
+static void on_haptic_test_thump(lv_event_t *e)   { (void)e; bsp_haptic_play_async(BSP_HAPTIC_THUMP); }
+
+static void on_about_ver_clicked(lv_event_t *e)
+{
+    (void)e;
+    s_about_taps++;
+    if (s_about_taps >= 5) {
+        s_about_taps = 0;
+        bsp_haptic_play_async(HAP_SUCCESS);
+        app_ui_nav_go(APP_UI_PAGE_DIAG, NULL);
+        return;
+    }
+    if (s_about_hint && s_about_taps >= 2) {
+        lv_label_set_text_fmt(s_about_hint, "再点 %u 次进入硬件诊断", (unsigned)(5 - s_about_taps));
+    }
+}
+
+/* ---- Decompression Toys: Wooden Fish, Ivory Pip Die, Companion Pet ---- */
+#define WOOD_BURST_MAX 16
+
+typedef struct {
+    lv_obj_t *img;
+    bool active;
+    float x, y;
+    float vx, vy;
+    float ang;       /* LVGL tenths of a degree (-280..+280) */
+    float ang_vel;
+    float zoom_from;
+    float zoom_to;
+    uint16_t age_ms;
+    uint16_t life_ms;
+} wood_burst_t;
 
 static lv_obj_t *s_toy_value = NULL;
-static bool s_toy_is_dice = false;
-static unsigned s_wood_count;
+static lv_obj_t *s_wood_ring = NULL;
+static lv_obj_t *s_wood_body = NULL;
+static lv_obj_t *s_wood_mallet = NULL;
+static uint8_t *s_wood_merit_buf = NULL;
+static lv_img_dsc_t s_wood_merit_dsc = {0};
+static EXT_RAM_BSS_ATTR wood_burst_t s_wood_burst[WOOD_BURST_MAX];
+static lv_timer_t *s_wood_burst_timer = NULL;
+static uint8_t s_wood_lane_idx = 0;
+static uint32_t s_wood_last_tap_ms = 0;
+static uint16_t s_wood_combo = 0;
+static lv_obj_t *s_pet_eye_l = NULL;
+static lv_obj_t *s_pet_eye_r = NULL;
+static lv_obj_t *s_pet_cheek_l = NULL;
+static lv_obj_t *s_pet_cheek_r = NULL;
+static unsigned s_wood_count = 0;
 static uint32_t s_pet_purr_until_ms = 0;
+static uint32_t s_pet_next_purr_ms = 0;
+static uint32_t s_pet_next_blink_ms = 0;
+static bool s_pet_blinking = false;
 
-void app_ui_pages_toy_shake(void)
+static void anim_bopa_cb(void *var, int32_t v)      { lv_obj_set_style_border_opa((lv_obj_t *)var, (lv_opa_t)v, 0); }
+static void anim_y_toy_cb(void *var, int32_t v)     { lv_obj_set_y((lv_obj_t *)var, (lv_coord_t)v); }
+static void anim_img_angle_cb(void *var, int32_t v) { lv_img_set_angle((lv_obj_t *)var, (int16_t)v); }
+static void anim_img_zoom_cb(void *var, int32_t v)  { lv_img_set_zoom((lv_obj_t *)var, (uint16_t)v); }
+static void anim_ring_sz_cb(void *var, int32_t v)
 {
-    if (!s_toy_is_dice || !s_toy_value) return;
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%u", (unsigned)(esp_random() % 6 + 1));
-    lv_label_set_text(s_toy_value, buf);
-    bsp_haptic_play_async(HAP_CONFIRM);
+    lv_obj_t *o = (lv_obj_t *)var;
+    lv_obj_set_size(o, (lv_coord_t)v, (lv_coord_t)v);
+    lv_obj_set_pos(o, (lv_coord_t)(226 - v / 2), (lv_coord_t)(256 - v / 2));
 }
 
-static void on_haptic_test_click(lv_event_t *e) { (void)e; bsp_haptic_play_async(BSP_HAPTIC_CLICK); }
-static void on_haptic_test_tick(lv_event_t *e)  { (void)e; bsp_haptic_play_async(BSP_HAPTIC_TICK); }
-static void on_haptic_test_thump(lv_event_t *e) { (void)e; bsp_haptic_play_async(BSP_HAPTIC_THUMP); }
-static void on_haptic_test_success(lv_event_t *e) { (void)e; bsp_haptic_play_async(HAP_SUCCESS); }
-static void on_haptic_test_error(lv_event_t *e) { (void)e; bsp_haptic_play_async(HAP_ERROR); }
+/* 60 FPS multi-stream diagonal "功德+1" fountain physics (inspired by Doge wooden-fish burst) */
+static void wood_burst_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    const float dt = 0.016f;
+    const int hw = (int)s_wood_merit_dsc.header.w / 2;
+    const int hh = (int)s_wood_merit_dsc.header.h / 2;
+    int alive = 0;
+
+    for (int i = 0; i < WOOD_BURST_MAX; i++) {
+        wood_burst_t *p = &s_wood_burst[i];
+        if (!p->active || !p->img) continue;
+
+        p->age_ms += 16;
+        if (p->age_ms >= p->life_ms) {
+            p->active = false;
+            lv_obj_add_flag(p->img, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        alive++;
+
+        /* Energetic initial fan burst -> smooth air drag -> buoyant incense-like float */
+        p->x += p->vx * dt;
+        p->y += p->vy * dt;
+        p->vx *= 0.946f;
+        p->vy = p->vy * 0.952f - 2.6f;
+        p->ang += p->ang_vel * dt;
+
+        float u = (float)p->age_ms / (float)p->life_ms;
+
+        /* Pop out small at strike dome -> rapidly bloom to crisp full size */
+        float su = u < 0.34f ? (u / 0.34f) : 1.0f;
+        float se = 1.0f - (1.0f - su) * (1.0f - su);
+        uint16_t zoom = (uint16_t)(p->zoom_from + (p->zoom_to - p->zoom_from) * se);
+
+        /* Crisp pop-in (0..8%) -> vivid mid-flight -> silky quadratic fade-out (56..100%) */
+        lv_opa_t opa;
+        if (u < 0.08f) {
+            opa = (lv_opa_t)(u * (255.0f / 0.08f));
+        } else if (u < 0.56f) {
+            opa = LV_OPA_COVER;
+        } else {
+            float fu = (u - 0.56f) / 0.44f;
+            float inv = 1.0f - fu;
+            opa = (lv_opa_t)(255.0f * inv * inv);
+        }
+
+        lv_obj_set_pos(p->img, (lv_coord_t)((int)lroundf(p->x) - hw),
+                       (lv_coord_t)((int)lroundf(p->y) - hh));
+        lv_img_set_zoom(p->img, zoom);
+        lv_img_set_angle(p->img, (int16_t)lroundf(p->ang));
+        lv_obj_set_style_img_opa(p->img, opa, 0);
+    }
+
+    if (alive == 0 && s_wood_burst_timer) {
+        lv_timer_pause(s_wood_burst_timer);
+    }
+}
+
+static void wood_spawn_merit_particle(bool is_spark)
+{
+    if (!s_wood_merit_buf || s_wood_merit_dsc.header.w == 0) return;
+
+    /* Alternate wide fan lanes so rapid taps spray left/center/right without stacking */
+    static const float s_fan_deg[6] = { -46.0f, 34.0f, -20.0f, 52.0f, -58.0f, 16.0f };
+    static const uint32_t s_tint_hex[3] = { 0xF7C488, 0xFFF3DC, 0xF2A65A };
+
+    /* Prefer an inactive slot; if all 16 are active, recycle the oldest (most faded) */
+    int idx = -1;
+    float best_prog = -1.0f;
+    int oldest_idx = 0;
+    for (int k = 0; k < WOOD_BURST_MAX; k++) {
+        if (!s_wood_burst[k].active) {
+            idx = k;
+            break;
+        }
+        float prog = (float)s_wood_burst[k].age_ms / (float)(s_wood_burst[k].life_ms ? s_wood_burst[k].life_ms : 1);
+        if (prog > best_prog) {
+            best_prog = prog;
+            oldest_idx = k;
+        }
+    }
+    if (idx < 0) idx = oldest_idx;
+
+    wood_burst_t *p = &s_wood_burst[idx];
+    if (!p->img) return;
+
+    uint32_t rng = esp_random();
+    float base_deg = s_fan_deg[s_wood_lane_idx % 6];
+    s_wood_lane_idx++;
+    float jitter = (float)((int)(rng & 0x1FU) - 16) * 0.65f;
+    float deg = base_deg + jitter;
+    if (is_spark) {
+        deg = (deg >= 0.0f) ? (deg + 16.0f) : (deg - 16.0f);
+    }
+    if (deg < -64.0f) deg = -64.0f;
+    if (deg >  64.0f) deg =  64.0f;
+    float rad = deg * 0.01745329f;
+
+    float spd = is_spark
+                ? (225.0f + (float)((rng >> 5) & 0x3FU))
+                : (205.0f + (float)((rng >> 5) & 0x7FU) * 0.85f);
+
+    p->x = 218.0f + sinf(rad) * 26.0f + (float)((int)((rng >> 12) & 0x0FU) - 8);
+    p->y = 166.0f + (float)((int)((rng >> 16) & 0x07U) - 4);
+    p->vx = sinf(rad) * spd;
+    p->vy = -cosf(rad) * spd;
+
+    /* Tilt follows diagonal spray direction (-28..+28 deg) with gentle mid-air sway */
+    float tilt = deg * 4.8f + (float)((int)((rng >> 20) & 0x0FU) - 8) * 3.0f;
+    if (tilt < -290.0f) tilt = -290.0f;
+    if (tilt >  290.0f) tilt =  290.0f;
+    p->ang = tilt;
+    p->ang_vel = (deg >= 0.0f ? 28.0f : -28.0f);
+
+    /* Start compact at strike dome and bloom up like the Doge fountain */
+    p->zoom_from = is_spark ? 96.0f : 116.0f;
+    p->zoom_to   = is_spark ? (168.0f + (float)((rng >> 24) & 0x1FU))
+                            : (224.0f + (float)((rng >> 24) & 0x3FU) * 0.9f);
+    p->age_ms = 0;
+    p->life_ms = is_spark ? 560 : (uint16_t)(680 + ((rng >> 10) & 0x0FU) * 10);
+    p->active = true;
+
+    lv_color_t tint = lv_color_hex(s_tint_hex[(idx + (rng & 1U)) % 3]);
+    lv_obj_set_style_img_recolor(p->img, tint, 0);
+    lv_obj_set_pos(p->img, (lv_coord_t)((int)lroundf(p->x) - (int)s_wood_merit_dsc.header.w / 2),
+                   (lv_coord_t)((int)lroundf(p->y) - (int)s_wood_merit_dsc.header.h / 2));
+    lv_img_set_zoom(p->img, (uint16_t)p->zoom_from);
+    lv_img_set_angle(p->img, (int16_t)lroundf(p->ang));
+    lv_obj_set_style_img_opa(p->img, LV_OPA_40, 0);
+    lv_obj_clear_flag(p->img, LV_OBJ_FLAG_HIDDEN);
+
+    if (s_wood_burst_timer) lv_timer_resume(s_wood_burst_timer);
+}
+
+static void pet_set_mood(bool happy, bool blink)
+{
+    if (!s_pet_eye_l || !s_pet_eye_r) return;
+    if (happy) {
+        lv_obj_set_size(s_pet_eye_l, 26, 8);
+        lv_obj_set_size(s_pet_eye_r, 26, 8);
+        lv_obj_set_pos(s_pet_eye_l, 52, 82);
+        lv_obj_set_pos(s_pet_eye_r, 122, 82);
+        if (s_pet_cheek_l) lv_obj_set_style_bg_opa(s_pet_cheek_l, LV_OPA_80, 0);
+        if (s_pet_cheek_r) lv_obj_set_style_bg_opa(s_pet_cheek_r, LV_OPA_80, 0);
+    } else if (blink) {
+        lv_obj_set_size(s_pet_eye_l, 22, 4);
+        lv_obj_set_size(s_pet_eye_r, 22, 4);
+        lv_obj_set_pos(s_pet_eye_l, 54, 84);
+        lv_obj_set_pos(s_pet_eye_r, 124, 84);
+    } else {
+        lv_obj_set_size(s_pet_eye_l, 20, 28);
+        lv_obj_set_size(s_pet_eye_r, 20, 28);
+        lv_obj_set_pos(s_pet_eye_l, 55, 72);
+        lv_obj_set_pos(s_pet_eye_r, 125, 72);
+        if (s_pet_cheek_l) lv_obj_set_style_bg_opa(s_pet_cheek_l, LV_OPA_30, 0);
+        if (s_pet_cheek_r) lv_obj_set_style_bg_opa(s_pet_cheek_r, LV_OPA_30, 0);
+    }
+}
+
+static void wood_mallet_rebound_cb(lv_anim_t *a)
+{
+    lv_obj_t *m = (lv_obj_t *)a->var;
+    if (!m || m != s_wood_mallet) return;
+    lv_anim_t rb;
+    lv_anim_init(&rb);
+    lv_anim_set_var(&rb, m);
+    lv_anim_set_exec_cb(&rb, anim_img_angle_cb);
+    lv_anim_set_values(&rb, -195, 0);
+    lv_anim_set_time(&rb, 135);
+    lv_anim_set_path_cb(&rb, lv_anim_path_ease_out);
+    lv_anim_start(&rb);
+}
+
+static void wood_body_rebound_cb(lv_anim_t *a)
+{
+    lv_obj_t *b = (lv_obj_t *)a->var;
+    if (!b || b != s_wood_body) return;
+    lv_anim_t rz;
+    lv_anim_init(&rz);
+    lv_anim_set_var(&rz, b);
+    lv_anim_set_exec_cb(&rz, anim_img_zoom_cb);
+    lv_anim_set_values(&rz, lv_img_get_zoom(b), 256);
+    lv_anim_set_time(&rz, 125);
+    lv_anim_set_path_cb(&rz, lv_anim_path_ease_out);
+    lv_anim_start(&rz);
+
+    lv_anim_t ry;
+    lv_anim_init(&ry);
+    lv_anim_set_var(&ry, b);
+    lv_anim_set_exec_cb(&ry, anim_y_toy_cb);
+    lv_anim_set_values(&ry, lv_obj_get_y(b), 168);
+    lv_anim_set_time(&ry, 125);
+    lv_anim_set_path_cb(&ry, lv_anim_path_ease_out);
+    lv_anim_start(&ry);
+}
 
 static void toy_clicked(lv_event_t *e)
 {
     const char *kind = lv_event_get_user_data(e);
-    if (!s_toy_value) return;
-    if (strcmp(kind, "骰子") == 0) {
-        char buf[8]; snprintf(buf, sizeof(buf), "%u", (unsigned)(esp_random() % 6 + 1));
-        lv_label_set_text(s_toy_value, buf);
+    if (strcmp(kind, "木鱼") == 0) {
+        uint32_t now_ms = lv_tick_get();
+        if (s_wood_last_tap_ms > 0 && (uint32_t)(now_ms - s_wood_last_tap_ms) < 340) {
+            if (s_wood_combo < 999) s_wood_combo++;
+        } else {
+            s_wood_combo = 1;
+        }
+        s_wood_last_tap_ms = now_ms;
+        bool rapid = (s_wood_combo >= 2);
+        uint32_t hit_ms = rapid ? 28 : 48;
+
+        if (s_toy_value) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "功德 +%u", ++s_wood_count);
+            lv_label_set_text(s_toy_value, buf);
+        }
+        if (s_wood_mallet) {
+            /* Continuous strike from current angle (no mid-air teleport), always rebounds to 0 */
+            lv_anim_del(s_wood_mallet, NULL);
+            int32_t cur_ang = lv_img_get_angle(s_wood_mallet);
+            if (cur_ang > 1800) cur_ang -= 3600;
+            int32_t start_ang = (cur_ang < -115) ? -75 : cur_ang;
+            lv_anim_t ma;
+            lv_anim_init(&ma);
+            lv_anim_set_var(&ma, s_wood_mallet);
+            lv_anim_set_exec_cb(&ma, anim_img_angle_cb);
+            lv_anim_set_values(&ma, start_ang, -195);
+            lv_anim_set_time(&ma, hit_ms);
+            lv_anim_set_path_cb(&ma, lv_anim_path_ease_out);
+            lv_anim_set_ready_cb(&ma, wood_mallet_rebound_cb);
+            lv_anim_start(&ma);
+        }
+        if (s_wood_body) {
+            /* Smooth recoil from current zoom/y -> always rebounds cleanly to (256, 168) */
+            lv_anim_del(s_wood_body, NULL);
+            lv_anim_t bz;
+            lv_anim_init(&bz);
+            lv_anim_set_var(&bz, s_wood_body);
+            lv_anim_set_exec_cb(&bz, anim_img_zoom_cb);
+            lv_anim_set_values(&bz, lv_img_get_zoom(s_wood_body), rapid ? 240 : 244);
+            lv_anim_set_time(&bz, hit_ms);
+            lv_anim_set_path_cb(&bz, lv_anim_path_ease_out);
+            lv_anim_set_ready_cb(&bz, wood_body_rebound_cb);
+            lv_anim_start(&bz);
+
+            lv_anim_t by;
+            lv_anim_init(&by);
+            lv_anim_set_var(&by, s_wood_body);
+            lv_anim_set_exec_cb(&by, anim_y_toy_cb);
+            lv_anim_set_values(&by, lv_obj_get_y(s_wood_body), rapid ? 175 : 174);
+            lv_anim_set_time(&by, hit_ms);
+            lv_anim_set_path_cb(&by, lv_anim_path_ease_out);
+            lv_anim_start(&by);
+        }
+        if (s_wood_ring) {
+            lv_anim_del(s_wood_ring, NULL);
+            lv_obj_clear_flag(s_wood_ring, LV_OBJ_FLAG_HIDDEN);
+            lv_anim_t a;
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, s_wood_ring);
+            lv_anim_set_exec_cb(&a, anim_ring_sz_cb);
+            lv_anim_set_values(&a, 190, 290);
+            lv_anim_set_time(&a, 340);
+            lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+            lv_anim_start(&a);
+
+            lv_anim_t b;
+            lv_anim_init(&b);
+            lv_anim_set_var(&b, s_wood_ring);
+            lv_anim_set_exec_cb(&b, anim_bopa_cb);
+            lv_anim_set_values(&b, 180, 0);
+            lv_anim_set_time(&b, 340);
+            lv_anim_start(&b);
+        }
+
+        /* Multi-stream diagonal "功德+1" fountain spray (adds side spark on rapid连敲!) */
+        wood_spawn_merit_particle(false);
+        if (s_wood_combo >= 3 && (s_wood_combo & 1U) == 1U) {
+            wood_spawn_merit_particle(true);
+        }
+
         bsp_haptic_play_async(BSP_HAPTIC_CLICK);
-    } else if (strcmp(kind, "木鱼") == 0) {
-        char buf[32]; snprintf(buf, sizeof(buf), "计数 %u", ++s_wood_count);
-        lv_label_set_text(s_toy_value, buf);
-        bsp_haptic_play_async(BSP_HAPTIC_CLICK);
+        bsp_audio_play_woodfish_async();
     } else {
-        lv_label_set_text(s_toy_value, "呼噜中 · 微震");
-        s_pet_purr_until_ms = lv_tick_get() + 1400;
+        uint32_t now = lv_tick_get();
+        if (s_toy_value) lv_label_set_text(s_toy_value, "呼噜中 · 好舒服");
+        s_pet_purr_until_ms = now + 1400;
+        s_pet_next_purr_ms = now + 200;
+        pet_set_mood(true, false);
         bsp_haptic_play_async(BSP_HAPTIC_TICK);
     }
+}
+
+/* ---- Signature 360-degree Precision Mechanical Fidget Dial ("棘轮") ---- */
+typedef struct {
+    const char *name;
+    int teeth;
+    bsp_haptic_effect_t haptic;
+    bool heavy_audio;
+} fidget_mode_t;
+
+static const fidget_mode_t s_fidget_modes[3] = {
+    { "相机光圈", 24, BSP_HAPTIC_CLICK, false },
+    { "瑞士表冠", 60, BSP_HAPTIC_TICK,  false },
+    { "机械重锁", 12, BSP_HAPTIC_THUMP, true  },
+};
+
+static uint8_t s_dial_mode = 0;
+static float s_dial_angle = 0.0f;
+static float s_dial_vel = 0.0f;      /* deg / sec */
+static int s_dial_last_notch = 0;
+static bool s_dial_dragging = false;
+static float s_dial_prev_touch_deg = 0.0f;
+static uint32_t s_dial_prev_ms = 0;
+static lv_timer_t *s_dial_timer = NULL;
+static lv_obj_t *s_dial_pip = NULL;
+static lv_obj_t *s_dial_arc = NULL;
+static lv_obj_t *s_dial_hub = NULL;
+static lv_obj_t *s_dial_num_lbl = NULL;
+static lv_obj_t *s_dial_mode_lbl = NULL;
+static EXT_RAM_BSS_ATTR lv_obj_t *s_dial_ticks[36];
+static EXT_RAM_BSS_ATTR lv_point_t s_dial_tick_pts[36][2];
+
+static lv_color_t fidget_mode_color(uint8_t m)
+{
+    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    if (m == 1) return th->pink;   /* Mist Lavender */
+    if (m == 2) return th->green;  /* Pistachio Sage */
+    return th->accent;             /* Apricot Macaron */
+}
+
+static void fidget_dial_render(void)
+{
+    const fidget_mode_t *md = &s_fidget_modes[s_dial_mode];
+    lv_color_t col = fidget_mode_color(s_dial_mode);
+
+    float norm = fmodf(s_dial_angle, 360.0f);
+    if (norm < 0.0f) norm += 360.0f;
+
+    float rad = (norm - 90.0f) * 0.0174532925f;
+    if (s_dial_pip) {
+        int px = (int)lroundf(233.0f + 174.0f * cosf(rad)) - 9;
+        int py = (int)lroundf(233.0f + 174.0f * sinf(rad)) - 9;
+        lv_obj_set_pos(s_dial_pip, (lv_coord_t)px, (lv_coord_t)py);
+        lv_obj_set_style_bg_color(s_dial_pip, col, 0);
+    }
+    if (s_dial_arc) {
+        int deg = (int)lroundf(norm);
+        lv_arc_set_rotation(s_dial_arc, (uint16_t)((deg + 240) % 360));
+        lv_obj_set_style_arc_color(s_dial_arc, col, LV_PART_INDICATOR);
+    }
+    if (s_dial_hub) {
+        lv_obj_set_style_border_color(s_dial_hub, col, 0);
+    }
+    int idx = ((int)floorf(norm * (float)md->teeth / 360.0f)) % md->teeth;
+    if (idx < 0) idx += md->teeth;
+    if (s_dial_num_lbl) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%02d", idx);
+        if (strcmp(lv_label_get_text(s_dial_num_lbl), buf) != 0) {
+            lv_label_set_text(s_dial_num_lbl, buf);
+        }
+    }
+    if (s_dial_mode_lbl) {
+        lv_obj_set_style_text_color(s_dial_mode_lbl, col, 0);
+    }
+}
+
+static void fidget_check_notch(void)
+{
+    const fidget_mode_t *md = &s_fidget_modes[s_dial_mode];
+    float step = 360.0f / (float)md->teeth;
+    int notch = (int)floorf(s_dial_angle / step);
+    if (notch != s_dial_last_notch) {
+        s_dial_last_notch = notch;
+        bsp_haptic_play_async(md->haptic);
+        if (md->heavy_audio) bsp_audio_play_bound_async();
+        else bsp_audio_play_tick_async();
+    }
+}
+
+static void fidget_phys_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (!s_dial_pip || s_dial_dragging) return;
+
+    const fidget_mode_t *md = &s_fidget_modes[s_dial_mode];
+    float step = 360.0f / (float)md->teeth;
+
+    if (fabsf(s_dial_vel) > 14.0f) {
+        s_dial_angle += s_dial_vel * 0.016f;
+        s_dial_vel *= 0.91f;
+        fidget_check_notch();
+        fidget_dial_render();
+    } else {
+        /* Magnetic detent snap to nearest tooth center */
+        s_dial_vel = 0.0f;
+        float target = (floorf(s_dial_angle / step) + 0.5f) * step;
+        float err = target - s_dial_angle;
+        if (fabsf(err) > 0.25f) {
+            s_dial_angle += err * 0.28f;
+            fidget_dial_render();
+        }
+    }
+}
+
+static void on_fidget_touch(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t *indev = lv_indev_get_act();
+    if (!indev) return;
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+
+    float dx = (float)p.x - 233.0f;
+    float dy = (float)p.y - 233.0f;
+    float r = hypotf(dx, dy);
+
+    if (code == LV_EVENT_PRESSED) {
+        if (r < 78.0f || p.x < 48) {
+            s_dial_dragging = false;
+            return;
+        }
+        s_dial_dragging = true;
+        s_dial_vel = 0.0f;
+        s_dial_prev_touch_deg = atan2f(dy, dx) * 57.2957795f;
+        s_dial_prev_ms = lv_tick_get();
+    } else if (code == LV_EVENT_PRESSING && s_dial_dragging) {
+        if (r < 32.0f) return;
+        float deg = atan2f(dy, dx) * 57.2957795f;
+        float delta = deg - s_dial_prev_touch_deg;
+        if (delta > 180.0f)  delta -= 360.0f;
+        if (delta < -180.0f) delta += 360.0f;
+        s_dial_prev_touch_deg = deg;
+
+        uint32_t now = lv_tick_get();
+        uint32_t dt = now - s_dial_prev_ms;
+        s_dial_prev_ms = now;
+        if (dt > 0 && dt < 120) {
+            float inst_v = delta * 1000.0f / (float)dt;
+            s_dial_vel = s_dial_vel * 0.55f + inst_v * 0.45f;
+            if (s_dial_vel > 900.0f)  s_dial_vel = 900.0f;
+            if (s_dial_vel < -900.0f) s_dial_vel = -900.0f;
+        }
+        s_dial_angle += delta;
+        fidget_check_notch();
+        fidget_dial_render();
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        s_dial_dragging = false;
+    }
+}
+
+static void on_fidget_mode_clicked(lv_event_t *e)
+{
+    (void)e;
+    s_dial_mode = (uint8_t)((s_dial_mode + 1) % 3);
+    s_dial_vel = 0.0f;
+    const fidget_mode_t *md = &s_fidget_modes[s_dial_mode];
+    float step = 360.0f / (float)md->teeth;
+    s_dial_last_notch = (int)floorf(s_dial_angle / step);
+    if (s_dial_mode_lbl) {
+        lv_label_set_text(s_dial_mode_lbl, md->name);
+    }
+    bsp_haptic_play_async(HAP_CONFIRM);
+    bsp_audio_play_press_async();
+    fidget_dial_render();
+}
+
+static bool build_fidget_dial(lv_obj_t *parent)
+{
+    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    const fidget_mode_t *md = &s_fidget_modes[s_dial_mode];
+    s_dial_vel = 0.0f;
+    s_dial_dragging = false;
+    s_dial_last_notch = (int)floorf(s_dial_angle / (360.0f / (float)md->teeth));
+
+    /* 1. 36 crisp outer precision dial ticks */
+    for (int i = 0; i < 36; i++) {
+        bool major = (i % 3 == 0);
+        float a = (float)i * 6.28318530718f / 36.0f;
+        float r_out = 224.0f;
+        float r_in  = r_out - (major ? 18.0f : 9.0f);
+        s_dial_tick_pts[i][0].x = (lv_coord_t)lroundf(233.0f + r_out * sinf(a));
+        s_dial_tick_pts[i][0].y = (lv_coord_t)lroundf(233.0f - r_out * cosf(a));
+        s_dial_tick_pts[i][1].x = (lv_coord_t)lroundf(233.0f + r_in  * sinf(a));
+        s_dial_tick_pts[i][1].y = (lv_coord_t)lroundf(233.0f - r_in  * cosf(a));
+        s_dial_ticks[i] = lv_line_create(parent);
+        lv_line_set_points(s_dial_ticks[i], s_dial_tick_pts[i], 2);
+        lv_obj_set_style_line_color(s_dial_ticks[i],
+                                    lv_color_hex(major ? 0x52525A : 0x28282E), 0);
+        lv_obj_set_style_line_width(s_dial_ticks[i], major ? 3 : 2, 0);
+        lv_obj_set_style_line_rounded(s_dial_ticks[i], true, 0);
+        lv_obj_clear_flag(s_dial_ticks[i], LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    /* 2. Active subtle sweep arc following rotation */
+    s_dial_arc = lv_arc_create(parent);
+    lv_obj_set_size(s_dial_arc, 368, 368);
+    lv_obj_center(s_dial_arc);
+    lv_arc_set_bg_angles(s_dial_arc, 0, 60);
+    lv_arc_set_range(s_dial_arc, 0, 100);
+    lv_arc_set_value(s_dial_arc, 100);
+    lv_obj_set_style_arc_opa(s_dial_arc, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_dial_arc, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(s_dial_arc, LV_OPA_50, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(s_dial_arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_dial_arc, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(s_dial_arc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_dial_arc, 0, 0);
+    lv_obj_clear_flag(s_dial_arc, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 3. Glowing orbiting index bead */
+    s_dial_pip = lv_obj_create(parent);
+    lv_obj_set_size(s_dial_pip, 18, 18);
+    lv_obj_set_style_radius(s_dial_pip, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(s_dial_pip, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_dial_pip, 0, 0);
+    lv_obj_clear_flag(s_dial_pip, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 4. Full-screen rotary touch capture ring */
+    lv_obj_t *ring_hit = lv_obj_create(parent);
+    lv_obj_remove_style_all(ring_hit);
+    lv_obj_set_size(ring_hit, 466, 466);
+    lv_obj_set_pos(ring_hit, 0, 0);
+    lv_obj_add_flag(ring_hit, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_clear_flag(ring_hit, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(ring_hit, on_fidget_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(ring_hit, on_fidget_touch, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(ring_hit, on_fidget_touch, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(ring_hit, on_fidget_touch, LV_EVENT_PRESS_LOST, NULL);
+
+    /* 5. Center ceramic hub: live 48px notch index + tap to cycle 3 gear feels */
+    s_dial_hub = lv_btn_create(parent);
+    lv_obj_set_size(s_dial_hub, 158, 158);
+    lv_obj_center(s_dial_hub);
+    lv_obj_set_style_radius(s_dial_hub, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_dial_hub, th->surface, 0);
+    lv_obj_set_style_bg_opa(s_dial_hub, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_dial_hub, 2, 0);
+    lv_obj_set_style_border_opa(s_dial_hub, LV_OPA_70, 0);
+    lv_obj_set_style_shadow_width(s_dial_hub, 0, 0);
+    lv_obj_set_style_pad_all(s_dial_hub, 0, 0);
+    lv_obj_add_flag(s_dial_hub, LV_OBJ_FLAG_EVENT_BUBBLE);
+    orb_press_fx(s_dial_hub, 66);
+    orb_no_tap(s_dial_hub);
+    lv_obj_add_event_cb(s_dial_hub, on_fidget_mode_clicked, LV_EVENT_CLICKED, NULL);
+
+    s_dial_num_lbl = lv_label_create(s_dial_hub);
+    lv_label_set_text(s_dial_num_lbl, "00");
+    lv_obj_set_style_text_font(s_dial_num_lbl, UI_FONT_TIME, 0);
+    lv_obj_set_style_text_color(s_dial_num_lbl, th->label, 0);
+    lv_obj_align(s_dial_num_lbl, LV_ALIGN_CENTER, 0, -14);
+
+    s_dial_mode_lbl = lv_label_create(s_dial_hub);
+    lv_label_set_text(s_dial_mode_lbl, md->name);
+    lv_obj_set_style_text_font(s_dial_mode_lbl, UI_FONT_CN_CAPTION, 0);
+    lv_obj_align(s_dial_mode_lbl, LV_ALIGN_CENTER, 0, 30);
+
+    fidget_dial_render();
+    s_dial_timer = lv_timer_create(fidget_phys_timer_cb, 16, NULL);
+    return true;
 }
 
 static bool build_toy(lv_obj_t *parent, const char *name)
@@ -1348,52 +2455,236 @@ static bool build_toy(lv_obj_t *parent, const char *name)
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
     if (name && strcmp(name, "触觉反馈") == 0) {
         page_header(parent, "触觉反馈");
-        lv_obj_t *b1 = tile_btn_create(parent, 61, 148, 169, 92, th->accent, th->on_accent,
-                                       "确认", NULL, NULL, NULL);
-        orb_no_tap(b1);
-        lv_obj_add_event_cb(b1, on_haptic_test_click, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *b2 = tile_btn_create(parent, 236, 148, 169, 92, th->surface, th->label,
-                                       "刻度", NULL, NULL, NULL);
-        orb_no_tap(b2);
-        lv_obj_add_event_cb(b2, on_haptic_test_tick, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *b3 = tile_btn_create(parent, 61, 250, 169, 72, th->surface, th->label,
-                                       "成功", NULL, NULL, NULL);
-        orb_no_tap(b3);
-        lv_obj_add_event_cb(b3, on_haptic_test_success, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *b4 = tile_btn_create(parent, 236, 250, 169, 72, th->surface, th->label,
-                                       "失败", NULL, NULL, NULL);
-        orb_no_tap(b4);
-        lv_obj_add_event_cb(b4, on_haptic_test_error, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *b5 = tile_btn_create(parent, 151, 334, 164, 58, th->surface, th->label,
-                                       "重击", NULL, NULL, NULL);
-        orb_no_tap(b5);
-        lv_obj_add_event_cb(b5, on_haptic_test_thump, LV_EVENT_CLICKED, NULL);
+        static const char *s_names[3] = { "轻柔", "标准", "强劲" };
+        for (int i = 0; i < 3; i++) {
+            lv_obj_t *lbl = NULL;
+            lv_obj_t *b = tile_btn_create(parent, 55 + i * 122, 134, 112, 86,
+                                          th->surface, th->label, s_names[i], NULL, &lbl, NULL);
+            orb_no_tap(b);
+            lv_obj_add_event_cb(b, on_hap_preset_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+            s_hap_preset_btns[i] = b;
+            s_hap_preset_lbls[i] = lbl;
+        }
+        refresh_haptic_preset_ui();
+
+        lv_obj_t *t1 = tile_btn_create(parent, 55, 246, 172, 74, th->surface, th->label,
+                                       "成功节奏", NULL, NULL, NULL);
+        orb_no_tap(t1);
+        lv_obj_add_event_cb(t1, on_haptic_test_success, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *t2 = tile_btn_create(parent, 239, 246, 172, 74, th->surface, th->label,
+                                       "低频重击", NULL, NULL, NULL);
+        orb_no_tap(t2);
+        lv_obj_add_event_cb(t2, on_haptic_test_thump, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *tip = lv_label_create(parent);
+        lv_label_set_text(tip, "点选档位即刻试震");
+        lv_obj_set_width(tip, 320);
+        lv_obj_set_pos(tip, 73, 344);
+        lv_obj_set_style_text_font(tip, UI_FONT_CN_CAPTION, 0);
+        lv_obj_set_style_text_color(tip, th->muted, 0);
+        lv_obj_set_style_text_align(tip, LV_TEXT_ALIGN_CENTER, 0);
         return true;
     }
+
+    if (name && strcmp(name, "关于设备") == 0) {
+        s_about_taps = 0;
+        page_header(parent, "关于设备");
+
+        lv_obj_t *title = lv_label_create(parent);
+        lv_label_set_text(title, "TactOrb");
+        lv_obj_set_width(title, 300);
+        lv_obj_set_pos(title, 83, 122);
+        lv_obj_set_style_text_font(title, UI_FONT_TITLE, 0);
+        lv_obj_set_style_text_color(title, th->label, 0);
+        lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+
+        lv_obj_t *sub = lv_label_create(parent);
+        lv_label_set_text(sub, "1.43C AMOLED · Taptic OS");
+        lv_obj_set_width(sub, 340);
+        lv_obj_set_pos(sub, 63, 166);
+        lv_obj_set_style_text_font(sub, UI_FONT_CN_CAPTION, 0);
+        lv_obj_set_style_text_color(sub, th->muted, 0);
+        lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, 0);
+
+        lv_obj_t *ver = tile_btn_create(parent, 103, 224, 260, 68,
+                                        th->surface, th->label, "版本 1.0.0", NULL, NULL, NULL);
+        lv_obj_add_event_cb(ver, on_about_ver_clicked, LV_EVENT_CLICKED, NULL);
+
+        s_about_hint = lv_label_create(parent);
+        lv_label_set_text(s_about_hint, "ESP32-S3 · 9R LRA · NFC");
+        lv_obj_set_width(s_about_hint, 340);
+        lv_obj_set_pos(s_about_hint, 63, 320);
+        lv_obj_set_style_text_font(s_about_hint, UI_FONT_CN_CAPTION, 0);
+        lv_obj_set_style_text_color(s_about_hint, th->muted, 0);
+        lv_obj_set_style_text_align(s_about_hint, LV_TEXT_ALIGN_CENTER, 0);
+        return true;
+    }
+
+    /* Signature TactOrb Circular Native Object: 360-degree Precision Fidget Dial */
+    if (name && strcmp(name, "棘轮") == 0) {
+        return build_fidget_dial(parent);
+    }
+
     if (!name || (strcmp(name, "骰子") && strcmp(name, "木鱼") && strcmp(name, "电子宠物"))) return false;
-    page_header(parent, name);
-    lv_obj_t *button = lv_btn_create(parent);
-    lv_obj_set_pos(button, 133, 128); lv_obj_set_size(button, 200, 200);
-    lv_obj_set_style_radius(button, strcmp(name, "骰子") == 0 ? 52 : LV_RADIUS_CIRCLE, 0);
-    lv_obj_add_flag(button, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_set_style_bg_color(button, th->pink, 0);
-    lv_obj_set_style_shadow_width(button, 0, 0);
-    lv_obj_add_event_cb(button, toy_clicked, LV_EVENT_CLICKED, (void *)name);
-    lv_obj_t *symbol = lv_label_create(button);
-    lv_label_set_text(symbol, !strcmp(name, "骰子") ? "3" : !strcmp(name, "木鱼") ? "叩" : "^ . ^");
-    lv_obj_set_style_text_font(symbol, !strcmp(name, "骰子") ? UI_FONT_DISPLAY_116 : &tactorb_cn24, 0);
-    lv_obj_set_style_text_color(symbol, th->on_pink, 0);
-    lv_obj_center(symbol);
-    s_toy_is_dice = (strcmp(name, "骰子") == 0);
-    s_toy_value = s_toy_is_dice ? symbol : lv_label_create(parent);
-    if (strcmp(name, "骰子")) {
-        char buf[32];
-        if (!strcmp(name, "木鱼")) snprintf(buf, sizeof(buf), "计数 %u", s_wood_count);
-        else snprintf(buf, sizeof(buf), "摸摸我");
-        lv_label_set_text(s_toy_value, buf);
-        lv_obj_set_style_text_font(s_toy_value, &tactorb_cn24, 0);
+
+    if (strcmp(name, "木鱼") == 0) {
+        /* 1. Expanding warm amber sound ripple behind the wooden fish */
+        s_wood_ring = lv_obj_create(parent);
+        lv_obj_set_size(s_wood_ring, 190, 190);
+        lv_obj_set_pos(s_wood_ring, 131, 149);
+        lv_obj_set_style_radius(s_wood_ring, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(s_wood_ring, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(s_wood_ring, 3, 0);
+        lv_obj_set_style_border_color(s_wood_ring, th->accent, 0);
+        lv_obj_set_style_border_opa(s_wood_ring, 0, 0);
+        lv_obj_clear_flag(s_wood_ring, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        /* 2. High-res realistic wooden fish sprite (236x178, anti-aliased RGBA) */
+        s_wood_body = lv_img_create(parent);
+        lv_img_set_src(s_wood_body, &s_woodfish_img_dsc);
+        lv_obj_set_pos(s_wood_body, 112, 168);
+        lv_img_set_pivot(s_wood_body, 118, 96);
+        lv_obj_clear_flag(s_wood_body, LV_OBJ_FLAG_CLICKABLE);
+
+        /* 3. Separate wooden mallet sprite pivoting around its right handle end */
+        s_wood_mallet = lv_img_create(parent);
+        lv_img_set_src(s_wood_mallet, &s_mallet_img_dsc);
+        lv_obj_set_pos(s_wood_mallet, 218, 108);
+        lv_img_set_pivot(s_wood_mallet, 170, 106);
+        lv_obj_clear_flag(s_wood_mallet, LV_OBJ_FLAG_CLICKABLE);
+
+        /* 4. Large comfortable transparent tap zone covering wooden fish & mallet */
+        lv_obj_t *hit = lv_obj_create(parent);
+        lv_obj_remove_style_all(hit);
+        lv_obj_set_size(hit, 310, 260);
+        lv_obj_set_pos(hit, 78, 102);
+        lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_clear_flag(hit, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(hit, toy_clicked, LV_EVENT_PRESSED, (void *)name);
+
+        /* 5. Shared anti-aliased "功德+1" alpha sprite + 16-slot diagonal fountain pool */
+        memset(s_wood_burst, 0, sizeof(s_wood_burst));
+        s_wood_lane_idx = 0;
+        s_wood_last_tap_ms = 0;
+        s_wood_combo = 0;
+
+        lv_obj_t *tmp_lbl = lv_label_create(parent);
+        lv_obj_set_pos(tmp_lbl, 0, 0);
+        lv_obj_set_style_bg_opa(tmp_lbl, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_pad_all(tmp_lbl, 4, 0);
+        lv_obj_set_style_text_font(tmp_lbl, UI_FONT_CN_BODY, 0);
+        lv_obj_set_style_text_color(tmp_lbl, lv_color_white(), 0);
+        lv_label_set_text(tmp_lbl, "功德+1");
+        lv_obj_update_layout(tmp_lbl);
+
+        uint32_t need = lv_snapshot_buf_size_needed(tmp_lbl, LV_IMG_CF_TRUE_COLOR_ALPHA);
+        if (s_wood_merit_buf) {
+            heap_caps_free(s_wood_merit_buf);
+            s_wood_merit_buf = NULL;
+        }
+        if (need > 0) {
+            s_wood_merit_buf = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (s_wood_merit_buf) {
+                if (lv_snapshot_take_to_buf(tmp_lbl, LV_IMG_CF_TRUE_COLOR_ALPHA,
+                                            &s_wood_merit_dsc, s_wood_merit_buf, need) != LV_RES_OK) {
+                    heap_caps_free(s_wood_merit_buf);
+                    s_wood_merit_buf = NULL;
+                    memset(&s_wood_merit_dsc, 0, sizeof(s_wood_merit_dsc));
+                }
+            }
+        }
+        lv_obj_del(tmp_lbl);
+
+        if (s_wood_merit_buf && s_wood_merit_dsc.header.w > 0) {
+            lv_coord_t piv_x = (lv_coord_t)(s_wood_merit_dsc.header.w / 2);
+            lv_coord_t piv_y = (lv_coord_t)(s_wood_merit_dsc.header.h / 2);
+            for (int i = 0; i < WOOD_BURST_MAX; i++) {
+                lv_obj_t *img = lv_img_create(parent);
+                lv_img_set_src(img, &s_wood_merit_dsc);
+                lv_img_set_pivot(img, piv_x, piv_y);
+                lv_img_set_antialias(img, true);
+                lv_obj_set_style_img_recolor_opa(img, LV_OPA_COVER, 0);
+                lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);
+                s_wood_burst[i].img = img;
+            }
+            s_wood_burst_timer = lv_timer_create(wood_burst_timer_cb, 16, NULL);
+            if (s_wood_burst_timer) lv_timer_pause(s_wood_burst_timer);
+        }
+
+        s_toy_value = lv_label_create(parent);
+        lv_label_set_text_fmt(s_toy_value, "功德 +%u", s_wood_count);
+        lv_obj_set_style_text_font(s_toy_value, UI_FONT_CN_BODY, 0);
+        lv_obj_set_style_text_color(s_toy_value, th->accent, 0);
+        lv_obj_align(s_toy_value, LV_ALIGN_TOP_MID, 0, 366);
+    } else if (strcmp(name, "骰子") == 0) {
+        dice3d_build(parent);
+    } else {
+        /* Expressive Soft Orb Companion Pet with blinking eyes & rosy cheeks */
+        lv_obj_t *pet = lv_btn_create(parent);
+        lv_obj_set_size(pet, 200, 200);
+        lv_obj_set_pos(pet, 133, 122);
+        lv_obj_set_style_radius(pet, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(pet, th->surface, 0);
+        lv_obj_set_style_border_width(pet, 2, 0);
+        lv_obj_set_style_border_color(pet, th->accent, 0);
+        lv_obj_set_style_border_opa(pet, LV_OPA_70, 0);
+        lv_obj_set_style_shadow_width(pet, 0, 0);
+        lv_obj_set_style_pad_all(pet, 0, 0);
+        lv_obj_add_flag(pet, LV_OBJ_FLAG_EVENT_BUBBLE);
+        orb_press_fx(pet, 88);
+        orb_no_tap(pet);
+        lv_obj_add_event_cb(pet, toy_clicked, LV_EVENT_CLICKED, (void *)name);
+
+        s_pet_eye_l = lv_obj_create(pet);
+        lv_obj_set_style_radius(s_pet_eye_l, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(s_pet_eye_l, th->accent, 0);
+        lv_obj_set_style_bg_opa(s_pet_eye_l, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_pet_eye_l, 0, 0);
+        lv_obj_clear_flag(s_pet_eye_l, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        s_pet_eye_r = lv_obj_create(pet);
+        lv_obj_set_style_radius(s_pet_eye_r, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(s_pet_eye_r, th->accent, 0);
+        lv_obj_set_style_bg_opa(s_pet_eye_r, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_pet_eye_r, 0, 0);
+        lv_obj_clear_flag(s_pet_eye_r, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        s_pet_cheek_l = lv_obj_create(pet);
+        lv_obj_set_size(s_pet_cheek_l, 22, 10);
+        lv_obj_set_pos(s_pet_cheek_l, 32, 112);
+        lv_obj_set_style_radius(s_pet_cheek_l, 5, 0);
+        lv_obj_set_style_bg_color(s_pet_cheek_l, th->pink, 0);
+        lv_obj_set_style_border_width(s_pet_cheek_l, 0, 0);
+        lv_obj_clear_flag(s_pet_cheek_l, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        s_pet_cheek_r = lv_obj_create(pet);
+        lv_obj_set_size(s_pet_cheek_r, 22, 10);
+        lv_obj_set_pos(s_pet_cheek_r, 146, 112);
+        lv_obj_set_style_radius(s_pet_cheek_r, 5, 0);
+        lv_obj_set_style_bg_color(s_pet_cheek_r, th->pink, 0);
+        lv_obj_set_style_border_width(s_pet_cheek_r, 0, 0);
+        lv_obj_clear_flag(s_pet_cheek_r, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *mouth = lv_obj_create(pet);
+        lv_obj_set_size(mouth, 18, 6);
+        lv_obj_set_pos(mouth, 91, 120);
+        lv_obj_set_style_radius(mouth, 3, 0);
+        lv_obj_set_style_bg_color(mouth, th->accent, 0);
+        lv_obj_set_style_bg_opa(mouth, LV_OPA_70, 0);
+        lv_obj_set_style_border_width(mouth, 0, 0);
+        lv_obj_clear_flag(mouth, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        pet_set_mood(false, false);
+        s_pet_next_blink_ms = lv_tick_get() + 2800;
+        s_pet_blinking = false;
+
+        s_toy_value = lv_label_create(parent);
+        lv_label_set_text(s_toy_value, "摸摸我");
+        lv_obj_set_style_text_font(s_toy_value, UI_FONT_CN_BODY, 0);
         lv_obj_set_style_text_color(s_toy_value, th->muted, 0);
-        lv_obj_align(s_toy_value, LV_ALIGN_TOP_MID, 0, 359);
+        lv_obj_align(s_toy_value, LV_ALIGN_TOP_MID, 0, 356);
     }
     return true;
 }
@@ -1422,12 +2713,69 @@ static void build_stub(lv_obj_t *parent, const char *param)
 static lv_obj_t *s_wifi_root = NULL;
 static bsp_wifi_state_t s_wifi_last_state = BSP_WIFI_STATE_UNCONFIGURED;
 static uint32_t s_wifi_last_sync_seq = 0;
+static uint8_t s_wifi_last_saved_cnt = 0;
+static char s_wifi_last_ssid[33] = {0};
+static uint8_t s_wifi_qr_mode = 0; /* 0 = WIFI: join SoftAP QR, 1 = http://192.168.4.1 QR */
+
+/* Static 1-bit indexed image buffer in PSRAM for razor-sharp 176x176 QR code (zero heap fragmentation) */
+#define WIFI_QR_PX 176
+static EXT_RAM_BSS_ATTR uint8_t s_wifi_qr_buf[LV_IMG_BUF_SIZE_INDEXED_1BIT(WIFI_QR_PX, WIFI_QR_PX)];
+static lv_img_dsc_t s_wifi_qr_dsc = {
+    .header.always_zero = 0,
+    .header.w = WIFI_QR_PX,
+    .header.h = WIFI_QR_PX,
+    .header.cf = LV_IMG_CF_INDEXED_1BIT,
+    .data_size = sizeof(s_wifi_qr_buf),
+    .data = s_wifi_qr_buf,
+};
+
+static bool wifi_render_qr(const char *text)
+{
+    uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
+    uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
+    if (!qrcodegen_encodeText(text, tmp, qr, qrcodegen_Ecc_MEDIUM,
+                              1, 6, qrcodegen_Mask_AUTO, true)) {
+        return false;
+    }
+    int qsz = qrcodegen_getSize(qr);
+    /* Palette: index 0 = pure white (#FFFFFF), index 1 = pure black (#000000) */
+    lv_color32_t *pal = (lv_color32_t *)s_wifi_qr_buf;
+    pal[0].full = 0xFFFFFFFFU;
+    pal[1].full = 0xFF000000U;
+
+    uint8_t *pixels = s_wifi_qr_buf + 8;
+    const int stride = (WIFI_QR_PX + 7) / 8;
+    memset(pixels, 0, (size_t)(stride * WIFI_QR_PX)); /* all white */
+
+    /* Integer module scale with >= 2-module quiet zone inside image (+ white card border) */
+    int scale = WIFI_QR_PX / (qsz + 4);
+    if (scale < 2) scale = 2;
+    int draw_px = qsz * scale;
+    int off = (WIFI_QR_PX - draw_px) / 2;
+
+    for (int my = 0; my < qsz; my++) {
+        for (int mx = 0; mx < qsz; mx++) {
+            if (!qrcodegen_getModule(qr, mx, my)) continue;
+            int y0 = off + my * scale;
+            int x0 = off + mx * scale;
+            for (int dy = 0; dy < scale; dy++) {
+                uint8_t *row = pixels + (y0 + dy) * stride;
+                for (int dx = 0; dx < scale; dx++) {
+                    int px = x0 + dx;
+                    row[px >> 3] |= (uint8_t)(0x80U >> (px & 7));
+                }
+            }
+        }
+    }
+    return true;
+}
 
 static void build_wifi_content(void);
 
 static void on_wifi_portal_start(lv_event_t *e)
 {
     (void)e;
+    s_wifi_qr_mode = 0;
     bsp_haptic_play_async(HAP_CONFIRM);
     bsp_wifi_time_start_portal();
     build_wifi_content();
@@ -1438,6 +2786,37 @@ static void on_wifi_portal_stop(lv_event_t *e)
     (void)e;
     bsp_haptic_play_async(HAP_CONFIRM);
     bsp_wifi_time_stop_portal();
+    build_wifi_content();
+}
+
+static void on_wifi_qr_toggle(lv_event_t *e)
+{
+    (void)e;
+    s_wifi_qr_mode ^= 1U;
+    bsp_haptic_play_async(HAP_SELECTION);
+    bsp_audio_play_tick_async();
+    build_wifi_content();
+}
+
+static void on_wifi_switch_saved(lv_event_t *e)
+{
+    (void)e;
+    size_t cnt = bsp_wifi_time_get_saved_count();
+    if (cnt < 2) return;
+    bsp_wifi_time_status_t wt = {0};
+    bsp_wifi_time_get_status(&wt);
+    size_t cur = 0;
+    char tmp[33];
+    for (size_t i = 0; i < cnt; i++) {
+        if (bsp_wifi_time_get_saved_ssid(i, tmp, sizeof(tmp)) && strcmp(tmp, wt.ssid) == 0) {
+            cur = i;
+            break;
+        }
+    }
+    size_t next = (cur + 1) % cnt;
+    bsp_haptic_play_async(HAP_SELECTION);
+    bsp_audio_play_tick_async();
+    bsp_wifi_time_connect_saved(next);
     build_wifi_content();
 }
 
@@ -1458,38 +2837,51 @@ static void build_wifi_content(void)
     bsp_wifi_time_get_status(&wt);
     s_wifi_last_state = wt.state;
     s_wifi_last_sync_seq = wt.sync_seq;
+    s_wifi_last_saved_cnt = wt.saved_count;
+    snprintf(s_wifi_last_ssid, sizeof(s_wifi_last_ssid), "%s", wt.ssid);
 
-    page_header(s_wifi_root, wt.state == BSP_WIFI_STATE_PORTAL ? "手机配网" : "Wi-Fi");
+    page_header(s_wifi_root, wt.state == BSP_WIFI_STATE_PORTAL ? "扫码配网" : "Wi-Fi");
 
     if (wt.state == BSP_WIFI_STATE_PORTAL) {
-        lv_obj_t *l1 = lv_label_create(s_wifi_root);
-        lv_label_set_text(l1, "连接 Wi-Fi 热点");
-        lv_obj_set_width(l1, 320);
-        lv_obj_set_pos(l1, 73, 118);
-        lv_obj_set_style_text_font(l1, UI_FONT_CN_CAPTION, 0);
-        lv_obj_set_style_text_color(l1, th->muted, 0);
-        lv_obj_set_style_text_align(l1, LV_TEXT_ALIGN_CENTER, 0);
+        const char *payload = (s_wifi_qr_mode == 0)
+            ? "WIFI:T:nopass;S:TactOrb-Setup;;"
+            : "http://192.168.4.1";
 
-        lv_obj_t *ap = lv_label_create(s_wifi_root);
-        lv_label_set_text(ap, "TactOrb-Setup");
-        lv_obj_set_width(ap, 360);
-        lv_obj_set_pos(ap, 53, 152);
-        lv_obj_set_style_text_font(ap, UI_FONT_TITLE, 0);
-        lv_obj_set_style_text_color(ap, th->blue, 0);
-        lv_obj_set_style_text_align(ap, LV_TEXT_ALIGN_CENTER, 0);
+        /* Pure white rounded card for instant iPhone/Android camera recognition */
+        lv_obj_t *card = lv_btn_create(s_wifi_root);
+        lv_obj_set_size(card, 192, 192);
+        lv_obj_set_pos(card, 137, 84);
+        lv_obj_set_style_radius(card, 20, 0);
+        lv_obj_set_style_bg_color(card, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(card, 0, 0);
+        lv_obj_set_style_shadow_width(card, 0, 0);
+        lv_obj_set_style_pad_all(card, 0, 0);
+        lv_obj_add_flag(card, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_add_event_cb(card, on_wifi_qr_toggle, LV_EVENT_CLICKED, NULL);
 
-        lv_obj_t *ip = lv_label_create(s_wifi_root);
-        lv_label_set_text(ip, "自动弹窗或打开 192.168.4.1");
-        lv_obj_set_width(ip, 360);
-        lv_obj_set_pos(ip, 53, 212);
-        lv_obj_set_style_text_font(ip, UI_FONT_CN_CAPTION, 0);
-        lv_obj_set_style_text_color(ip, th->label, 0);
-        lv_obj_set_style_text_align(ip, LV_TEXT_ALIGN_CENTER, 0);
+        if (wifi_render_qr(payload)) {
+            lv_obj_t *img = lv_img_create(card);
+            lv_img_set_src(img, &s_wifi_qr_dsc);
+            lv_obj_center(img);
+        }
+
+        lv_obj_t *step = lv_label_create(s_wifi_root);
+        lv_label_set_text(step, s_wifi_qr_mode == 0
+                          ? "1. 扫码加入 TactOrb-Setup"
+                          : "2. 扫码打开 192.168.4.1");
+        lv_obj_set_width(step, 360);
+        lv_obj_set_pos(step, 53, 286);
+        lv_obj_set_style_text_font(step, UI_FONT_CN_CAPTION, 0);
+        lv_obj_set_style_text_color(step, th->blue, 0);
+        lv_obj_set_style_text_align(step, LV_TEXT_ALIGN_CENTER, 0);
 
         lv_obj_t *tip = lv_label_create(s_wifi_root);
-        lv_label_set_text(tip, "提交后自动连接网络");
-        lv_obj_set_width(tip, 320);
-        lv_obj_set_pos(tip, 73, 248);
+        lv_label_set_text(tip, s_wifi_qr_mode == 0
+                          ? "未弹窗？点二维码切网址码"
+                          : "点二维码切回热点码");
+        lv_obj_set_width(tip, 340);
+        lv_obj_set_pos(tip, 63, 316);
         lv_obj_set_style_text_font(tip, UI_FONT_CN_CAPTION, 0);
         lv_obj_set_style_text_color(tip, th->muted, 0);
         lv_obj_set_style_text_align(tip, LV_TEXT_ALIGN_CENTER, 0);
@@ -1502,36 +2894,49 @@ static void build_wifi_content(void)
         lv_label_set_text(ssid, wt.has_saved_ssid ? wt.ssid : "未配置网络");
         lv_obj_set_size(ssid, 340, UI_FONT_CN_BODY->line_height);
         lv_label_set_long_mode(ssid, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(ssid, 63, 114);
+        lv_obj_set_pos(ssid, 63, 102);
         lv_obj_set_style_text_font(ssid, UI_FONT_CN_BODY, 0);
         lv_obj_set_style_text_color(ssid, th->label, 0);
         lv_obj_set_style_text_align(ssid, LV_TEXT_ALIGN_CENTER, 0);
 
         lv_obj_t *st_lbl = lv_label_create(s_wifi_root);
-        char sbuf[72];
+        char sbuf[88];
         if (wt.state == BSP_WIFI_STATE_CONNECTED && wt.ip_str[0]) {
             snprintf(sbuf, sizeof(sbuf), "%s · %s", wt.status_msg, wt.ip_str);
+        } else if (wt.saved_count > 0) {
+            snprintf(sbuf, sizeof(sbuf), "%s · 已记住 %u 个", wt.status_msg, (unsigned)wt.saved_count);
         } else {
             snprintf(sbuf, sizeof(sbuf), "%s", wt.status_msg);
         }
         lv_label_set_text(st_lbl, sbuf);
         lv_obj_set_width(st_lbl, 360);
-        lv_obj_set_pos(st_lbl, 53, 154);
+        lv_obj_set_pos(st_lbl, 53, 142);
         lv_obj_set_style_text_font(st_lbl, UI_FONT_CN_CAPTION, 0);
         lv_obj_set_style_text_color(st_lbl,
             wt.state == BSP_WIFI_STATE_CONNECTED ? th->green : th->muted, 0);
         lv_obj_set_style_text_align(st_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
-        lv_obj_t *prov = tile_btn_create(s_wifi_root, 53, 214, 360, 74,
+        lv_obj_t *prov = tile_btn_create(s_wifi_root, 53, 192, 360, 68,
                                          th->blue, th->on_blue,
-                                         "手机配网", NULL, NULL, NULL);
+                                         "扫码配网", NULL, NULL, NULL);
         orb_no_tap(prov);
         lv_obj_add_event_cb(prov, on_wifi_portal_start, LV_EVENT_CLICKED, NULL);
 
+        if (wt.saved_count > 1) {
+            char sw_lbl[48];
+            snprintf(sw_lbl, sizeof(sw_lbl), "切换已存 Wi-Fi (%u)", (unsigned)wt.saved_count);
+            lv_obj_t *sw = tile_btn_create(s_wifi_root, 63, 272, 340, 58,
+                                           th->surface, th->label,
+                                           sw_lbl, NULL, NULL, NULL);
+            orb_no_tap(sw);
+            lv_obj_add_event_cb(sw, on_wifi_switch_saved, LV_EVENT_CLICKED, NULL);
+        }
+
         if (wt.has_saved_ssid) {
-            lv_obj_t *fgt = tile_btn_create(s_wifi_root, 93, 308, 280, 64,
+            int fy = (wt.saved_count > 1) ? 342 : 286;
+            lv_obj_t *fgt = tile_btn_create(s_wifi_root, 103, fy, 260, 56,
                                             th->surface, th->pink,
-                                            "忽略网络", NULL, NULL, NULL);
+                                            "忽略当前网络", NULL, NULL, NULL);
             lv_obj_add_event_cb(fgt, on_wifi_forget, LV_EVENT_CLICKED, NULL);
         }
     }
@@ -1548,25 +2953,38 @@ static void tick_wifi(void)
     if (!s_wifi_root) return;
     bsp_wifi_time_status_t wt = {0};
     bsp_wifi_time_get_status(&wt);
-    if (wt.state != s_wifi_last_state || wt.sync_seq != s_wifi_last_sync_seq) {
+    if (wt.state != s_wifi_last_state || wt.sync_seq != s_wifi_last_sync_seq ||
+        wt.saved_count != s_wifi_last_saved_cnt || strcmp(wt.ssid, s_wifi_last_ssid) != 0) {
         build_wifi_content();
     }
 }
 
-/* ================= MAGNETIC DOCK MODE (P7 CHRG#) ================= */
+/* ================= MAGNETIC DOCK MODE (StandBy x Braun Desktop Object) ================= */
 
 static lv_obj_t *s_dock_root = NULL;
 static lv_obj_t *s_dock_time_lbl = NULL;
 static lv_obj_t *s_dock_bat_lbl = NULL;
+static lv_obj_t *s_dock_arc = NULL;
+static lv_obj_t *s_dock_eye_l = NULL;
+static lv_obj_t *s_dock_eye_r = NULL;
 static bool s_dock_smile = false;
 static uint32_t s_dock_last_bat_ms = 0;
 
 static void build_dock_content(void);
 
+static void on_dock_ai_clicked(lv_event_t *e)
+{
+    (void)e;
+    bsp_haptic_play_async(HAP_SELECTION);
+    app_ui_nav_go(APP_UI_PAGE_AI, NULL);
+}
+
 static void on_dock_toggle_mode(lv_event_t *e)
 {
     (void)e;
     s_dock_smile = !s_dock_smile;
+    bsp_haptic_play_async(HAP_SELECTION);
+    bsp_audio_play_tick_async();
     build_dock_content();
 }
 
@@ -1576,94 +2994,123 @@ static void build_dock_content(void)
     lv_obj_clean(s_dock_root);
     s_dock_time_lbl = NULL;
     s_dock_bat_lbl = NULL;
+    s_dock_arc = NULL;
+    s_dock_eye_l = NULL;
+    s_dock_eye_r = NULL;
     s_dock_last_bat_ms = 0;
 
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+
+    /* Ultra-thin outer Pistachio Sage charging progress ring */
+    s_dock_arc = lv_arc_create(s_dock_root);
+    lv_obj_set_size(s_dock_arc, 456, 456);
+    lv_obj_center(s_dock_arc);
+    lv_arc_set_rotation(s_dock_arc, 270);
+    lv_arc_set_bg_angles(s_dock_arc, 0, 360);
+    lv_arc_set_range(s_dock_arc, 0, 100);
+    lv_arc_set_value(s_dock_arc, 0);
+    lv_obj_set_style_arc_width(s_dock_arc, 4, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_dock_arc, th->surface, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_dock_arc, 5, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_dock_arc, th->green, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(s_dock_arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_dock_arc, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(s_dock_arc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_dock_arc, 0, 0);
+    lv_obj_clear_flag(s_dock_arc, LV_OBJ_FLAG_CLICKABLE);
+
     if (s_dock_smile) {
-        lv_obj_t *hdr = lv_label_create(s_dock_root);
-        lv_label_set_text(hdr, "桌面模式");
-        lv_obj_set_width(hdr, 240);
-        lv_obj_set_pos(hdr, 113, 52);
-        lv_obj_set_style_text_font(hdr, UI_FONT_CN_BODY, 0);
-        lv_obj_set_style_text_color(hdr, th->accent, 0);
-        lv_obj_set_style_text_align(hdr, LV_TEXT_ALIGN_CENTER, 0);
+        /* Minimalist OLED Glowing Companion Eyes (zero clunky circle/button) */
+        s_dock_eye_l = lv_obj_create(s_dock_root);
+        lv_obj_set_size(s_dock_eye_l, 26, 68);
+        lv_obj_set_pos(s_dock_eye_l, 152, 186);
+        lv_obj_set_style_radius(s_dock_eye_l, 13, 0);
+        lv_obj_set_style_bg_color(s_dock_eye_l, th->accent, 0);
+        lv_obj_set_style_bg_opa(s_dock_eye_l, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_dock_eye_l, 0, 0);
+        lv_obj_clear_flag(s_dock_eye_l, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-        lv_obj_t *face = lv_btn_create(s_dock_root);
-        lv_obj_set_size(face, 204, 204);
-        lv_obj_set_pos(face, 131, 108);
-        lv_obj_set_style_radius(face, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(face, th->accent, 0);
-        lv_obj_set_style_shadow_width(face, 0, 0);
-        lv_obj_set_style_border_width(face, 0, 0);
-        orb_press_fx(face, LV_RADIUS_CIRCLE);
-        lv_obj_add_event_cb(face, on_dock_toggle_mode, LV_EVENT_CLICKED, NULL);
+        s_dock_eye_r = lv_obj_create(s_dock_root);
+        lv_obj_set_size(s_dock_eye_r, 26, 68);
+        lv_obj_set_pos(s_dock_eye_r, 288, 186);
+        lv_obj_set_style_radius(s_dock_eye_r, 13, 0);
+        lv_obj_set_style_bg_color(s_dock_eye_r, th->accent, 0);
+        lv_obj_set_style_bg_opa(s_dock_eye_r, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_dock_eye_r, 0, 0);
+        lv_obj_clear_flag(s_dock_eye_r, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-        lv_obj_t *eye1 = lv_obj_create(face);
-        lv_obj_set_size(eye1, 20, 44);
-        lv_obj_set_pos(eye1, 54, 62);
-        lv_obj_set_style_radius(eye1, 10, 0);
-        lv_obj_set_style_bg_color(eye1, th->on_accent, 0);
-        lv_obj_set_style_border_width(eye1, 0, 0);
-        lv_obj_clear_flag(eye1, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *eye2 = lv_obj_create(face);
-        lv_obj_set_size(eye2, 20, 44);
-        lv_obj_set_pos(eye2, 130, 62);
-        lv_obj_set_style_radius(eye2, 10, 0);
-        lv_obj_set_style_bg_color(eye2, th->on_accent, 0);
-        lv_obj_set_style_border_width(eye2, 0, 0);
-        lv_obj_clear_flag(eye2, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *mouth = lv_arc_create(face);
-        lv_obj_set_size(mouth, 72, 72);
-        lv_obj_set_pos(mouth, 66, 92);
-        lv_arc_set_bg_angles(mouth, 30, 150);
-        lv_arc_set_value(mouth, 0);
-        lv_obj_set_style_arc_width(mouth, 6, LV_PART_MAIN);
-        lv_obj_set_style_arc_color(mouth, th->on_accent, LV_PART_MAIN);
-        lv_obj_set_style_arc_rounded(mouth, true, LV_PART_MAIN);
-        lv_obj_set_style_arc_opa(mouth, LV_OPA_TRANSP, LV_PART_INDICATOR);
-        lv_obj_set_style_bg_opa(mouth, LV_OPA_TRANSP, LV_PART_KNOB);
-        lv_obj_set_style_bg_opa(mouth, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(mouth, 0, 0);
-        lv_obj_clear_flag(mouth, LV_OBJ_FLAG_CLICKABLE);
-
-        lv_obj_t *sw = tile_btn_create(s_dock_root, 143, 344, 180, 54,
-                                       th->surface, th->label, "切换时钟", NULL, NULL, NULL);
-        lv_obj_add_event_cb(sw, on_dock_toggle_mode, LV_EVENT_CLICKED, NULL);
+        s_dock_bat_lbl = lv_label_create(s_dock_root);
+        lv_label_set_text(s_dock_bat_lbl, "充电中");
+        lv_obj_set_width(s_dock_bat_lbl, 240);
+        lv_obj_set_pos(s_dock_bat_lbl, 113, 356);
+        lv_obj_set_style_text_font(s_dock_bat_lbl, UI_FONT_CN_CAPTION, 0);
+        lv_obj_set_style_text_color(s_dock_bat_lbl, th->green, 0);
+        lv_obj_set_style_text_align(s_dock_bat_lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_clear_flag(s_dock_bat_lbl, LV_OBJ_FLAG_CLICKABLE);
     } else {
-        lv_obj_t *hdr = lv_label_create(s_dock_root);
-        lv_label_set_text(hdr, "桌面模式");
-        lv_obj_set_width(hdr, 240);
-        lv_obj_set_pos(hdr, 113, 64);
-        lv_obj_set_style_text_font(hdr, UI_FONT_CN_BODY, 0);
-        lv_obj_set_style_text_color(hdr, th->green, 0);
-        lv_obj_set_style_text_align(hdr, LV_TEXT_ALIGN_CENTER, 0);
-
+        /* StandBy x Braun Desktop Clock: pure centered numerals + subtle charging pill */
         s_dock_time_lbl = lv_label_create(s_dock_root);
         lv_label_set_text(s_dock_time_lbl, "--:--");
         lv_obj_set_size(s_dock_time_lbl, 400, 128);
-        lv_obj_set_pos(s_dock_time_lbl, 33, 134);
+        lv_obj_align(s_dock_time_lbl, LV_ALIGN_CENTER, 0, -14);
         lv_obj_set_style_text_font(s_dock_time_lbl, UI_FONT_DISPLAY_116, 0);
         lv_obj_set_style_text_color(s_dock_time_lbl, th->label, 0);
         lv_obj_set_style_text_align(s_dock_time_lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_clear_flag(s_dock_time_lbl, LV_OBJ_FLAG_CLICKABLE);
 
         s_dock_bat_lbl = lv_label_create(s_dock_root);
         lv_label_set_text(s_dock_bat_lbl, "充电中");
         lv_obj_set_width(s_dock_bat_lbl, 280);
-        lv_obj_set_pos(s_dock_bat_lbl, 93, 276);
-        lv_obj_set_style_text_font(s_dock_bat_lbl, UI_FONT_CN_BODY, 0);
+        lv_obj_set_pos(s_dock_bat_lbl, 93, 316);
+        lv_obj_set_style_text_font(s_dock_bat_lbl, UI_FONT_CN_CAPTION, 0);
         lv_obj_set_style_text_color(s_dock_bat_lbl, th->green, 0);
         lv_obj_set_style_text_align(s_dock_bat_lbl, LV_TEXT_ALIGN_CENTER, 0);
-
-        lv_obj_t *sw = edge_btn_create(s_dock_root, "切换笑脸", th->green, th->on_green, NULL);
-        lv_obj_add_event_cb(sw, on_dock_toggle_mode, LV_EVENT_CLICKED, NULL);
+        lv_obj_clear_flag(s_dock_bat_lbl, LV_OBJ_FLAG_CLICKABLE);
     }
+
+    /* Full-screen effortless tap toggles Clock <-> Companion Eyes */
+    lv_obj_t *hit = lv_obj_create(s_dock_root);
+    lv_obj_remove_style_all(hit);
+    lv_obj_set_size(hit, 466, 466);
+    lv_obj_set_pos(hit, 0, 0);
+    lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_clear_flag(hit, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(hit, on_dock_toggle_mode, LV_EVENT_CLICKED, NULL);
+
+    /* Subtle bottom XiaoZhi desktop companion voice pill (sits above full-screen toggle) */
+    lv_obj_t *ai_pill = lv_btn_create(s_dock_root);
+    lv_obj_set_size(ai_pill, 126, 42);
+    lv_obj_align(ai_pill, LV_ALIGN_BOTTOM_MID, 0, -34);
+    lv_obj_set_style_radius(ai_pill, 21, 0);
+    lv_obj_set_style_bg_color(ai_pill, th->surface, 0);
+    lv_obj_set_style_bg_opa(ai_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(ai_pill, 1, 0);
+    lv_obj_set_style_border_color(ai_pill, th->pink, 0);
+    lv_obj_set_style_border_opa(ai_pill, LV_OPA_60, 0);
+    lv_obj_set_style_shadow_width(ai_pill, 0, 0);
+    lv_obj_set_style_pad_all(ai_pill, 0, 0);
+    orb_press_fx(ai_pill, 16);
+    lv_obj_add_event_cb(ai_pill, on_dock_ai_clicked, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *ai_dot = lv_obj_create(ai_pill);
+    lv_obj_set_size(ai_dot, 8, 8);
+    lv_obj_align(ai_dot, LV_ALIGN_LEFT_MID, 22, 0);
+    lv_obj_set_style_radius(ai_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(ai_dot, th->pink, 0);
+    lv_obj_set_style_border_width(ai_dot, 0, 0);
+    lv_obj_clear_flag(ai_dot, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *ai_lbl = lv_label_create(ai_pill);
+    lv_label_set_text(ai_lbl, "小智");
+    lv_obj_set_style_text_font(ai_lbl, UI_FONT_CN_CAPTION, 0);
+    lv_obj_set_style_text_color(ai_lbl, th->pink, 0);
+    lv_obj_align(ai_lbl, LV_ALIGN_CENTER, 8, 0);
+    lv_obj_clear_flag(ai_lbl, LV_OBJ_FLAG_CLICKABLE);
 }
 
 static void tick_dock(void)
 {
-    if (!s_dock_root || s_dock_smile) return;
+    if (!s_dock_root) return;
     if (s_dock_time_lbl) {
         time_t now = time(NULL);
         struct tm tmv;
@@ -1679,13 +3126,14 @@ static void tick_dock(void)
         }
     }
     uint32_t ms = lv_tick_get();
-    if (s_dock_bat_lbl && (ms - s_dock_last_bat_ms >= 5000 || s_dock_last_bat_ms == 0)) {
+    if (ms - s_dock_last_bat_ms >= 5000 || s_dock_last_bat_ms == 0) {
         s_dock_last_bat_ms = ms ? ms : 1;
         char buf[32];
         uint8_t pct = 0;
         bool charging = false;
         face_bat_text(buf, sizeof(buf), &pct, &charging);
-        if (strcmp(lv_label_get_text(s_dock_bat_lbl), buf) != 0) {
+        if (s_dock_arc) lv_arc_set_value(s_dock_arc, pct);
+        if (s_dock_bat_lbl && strcmp(lv_label_get_text(s_dock_bat_lbl), buf) != 0) {
             lv_label_set_text(s_dock_bat_lbl, buf);
         }
     }
@@ -1727,10 +3175,30 @@ void app_ui_pages_tick(app_ui_page_t page)
 {
     /* The router ticks HOME once, then the foreground page if present. */
     if (page == APP_UI_PAGE_HOME) app_ui_focus_tick();
-    if (s_pet_purr_until_ms && s_toy_value &&
-        (int32_t)(lv_tick_get() - s_pet_purr_until_ms) >= 0) {
-        s_pet_purr_until_ms = 0;
-        lv_label_set_text(s_toy_value, "摸摸我");
+    if (page == APP_UI_PAGE_STUB) {
+        uint32_t now = lv_tick_get();
+        /* Companion pet purring & natural eye blink */
+        if (s_pet_purr_until_ms && s_toy_value) {
+            if ((int32_t)(now - s_pet_purr_until_ms) >= 0) {
+                s_pet_purr_until_ms = 0;
+                s_pet_next_purr_ms = 0;
+                pet_set_mood(false, false);
+                lv_label_set_text(s_toy_value, "摸摸我");
+            } else if (s_pet_next_purr_ms && (int32_t)(now - s_pet_next_purr_ms) >= 0) {
+                s_pet_next_purr_ms = now + 200;
+                bsp_haptic_play_async(BSP_HAPTIC_TICK);
+            }
+        } else if (s_pet_eye_l && s_pet_next_blink_ms && (int32_t)(now - s_pet_next_blink_ms) >= 0) {
+            if (!s_pet_blinking) {
+                s_pet_blinking = true;
+                pet_set_mood(false, true);
+                s_pet_next_blink_ms = now + 150;
+            } else {
+                s_pet_blinking = false;
+                pet_set_mood(false, false);
+                s_pet_next_blink_ms = now + 2600 + (esp_random() % 1800);
+            }
+        }
     }
     switch (page) {
         case APP_UI_PAGE_HOME:     tick_home(); break;
@@ -1739,6 +3207,7 @@ void app_ui_pages_tick(app_ui_page_t page)
         case APP_UI_PAGE_QUICK:    tick_quick(); break;
         case APP_UI_PAGE_WIFI:     tick_wifi(); break;
         case APP_UI_PAGE_DOCK:     tick_dock(); break;
+        case APP_UI_PAGE_AI:       tick_ai(); break;
         case APP_UI_PAGE_WALLET:   app_ui_wallet_tick(); break;
         default: break;
     }
@@ -1746,6 +3215,8 @@ void app_ui_pages_tick(app_ui_page_t page)
 
 void app_ui_pages_set_ambient(bool ambient)
 {
+    s_home_is_ambient = ambient;
+    tick_home_focus_pill();
     face_ctx_t *ctx = &s_home_ctx;
     lv_opa_t digit_opa = ambient ? LV_OPA_50 : LV_OPA_COVER;
     if (ctx->hour_lbl) lv_obj_set_style_text_opa(ctx->hour_lbl, digit_opa, 0);
@@ -1768,13 +3239,27 @@ void app_ui_pages_set_ambient(bool ambient)
     }
 }
 
+void app_ui_pages_dice_roll_now(void)
+{
+    if (s_d3_canvas) {
+        dice3d_toss(0.0f, 0.0f);
+    }
+}
+
 void app_ui_pages_cleanup_subpage(void)
 {
+    if (s_ai_page_open) {
+        s_ai_page_open = false;
+        bsp_ai_leave();
+    }
     app_ui_focus_cleanup();
     app_ui_wallet_cleanup();
+    dice3d_cleanup();
     face_ctx_clear(&s_prev_ctx);
+    s_edit_frame = NULL;
     s_edit_prev_cont = NULL;
     s_edit_name_lbl = NULL;
+    for (int i = 0; i < 3; i++) s_edit_dots[i] = NULL;
     s_haptic_detail = NULL;
     s_quick_wifi_btn = NULL;
     s_quick_wifi_icon = NULL;
@@ -1783,18 +3268,76 @@ void app_ui_pages_cleanup_subpage(void)
     s_quick_mute_icon = NULL;
     s_quick_mute_sub = NULL;
     s_quick_bright_lbl = NULL;
+    s_quick_arc = NULL;
+    s_quick_arc_armed = false;
+    s_quick_arc_locked = false;
     s_wifi_root = NULL;
     s_dock_root = NULL;
     s_dock_time_lbl = NULL;
     s_dock_bat_lbl = NULL;
+    s_dock_arc = NULL;
+    s_dock_eye_l = NULL;
+    s_dock_eye_r = NULL;
+    s_ai_state_lbl = NULL;
     s_ai_notice_lbl = NULL;
+    s_ai_code_lbl = NULL;
+    s_ai_halo = NULL;
+    s_ai_orb = NULL;
+    for (int i = 0; i < 5; i++) s_ai_bars[i] = NULL;
+    if (s_dial_timer) {
+        lv_timer_del(s_dial_timer);
+        s_dial_timer = NULL;
+    }
+    s_dial_dragging = false;
+    s_dial_vel = 0.0f;
+    s_dial_pip = NULL;
+    s_dial_arc = NULL;
+    s_dial_hub = NULL;
+    s_dial_num_lbl = NULL;
+    s_dial_mode_lbl = NULL;
+    for (int i = 0; i < 36; i++) s_dial_ticks[i] = NULL;
     s_toy_value = NULL;
-    s_toy_is_dice = false;
+    if (s_wood_ring) lv_anim_del(s_wood_ring, NULL);
+    if (s_wood_body) lv_anim_del(s_wood_body, NULL);
+    if (s_wood_mallet) lv_anim_del(s_wood_mallet, NULL);
+    if (s_wood_burst_timer) {
+        lv_timer_del(s_wood_burst_timer);
+        s_wood_burst_timer = NULL;
+    }
+    for (int i = 0; i < WOOD_BURST_MAX; i++) {
+        /* Detach sprite reference before freeing PSRAM snapshot buffer */
+        if (s_wood_burst[i].img) lv_obj_del(s_wood_burst[i].img);
+        s_wood_burst[i].img = NULL;
+        s_wood_burst[i].active = false;
+    }
+    if (s_wood_merit_buf) {
+        heap_caps_free(s_wood_merit_buf);
+        s_wood_merit_buf = NULL;
+    }
+    memset(&s_wood_merit_dsc, 0, sizeof(s_wood_merit_dsc));
+    s_wood_ring = NULL;
+    s_wood_body = NULL;
+    s_wood_mallet = NULL;
+    for (int i = 0; i < 3; i++) {
+        s_hap_preset_btns[i] = NULL;
+        s_hap_preset_lbls[i] = NULL;
+    }
+    s_about_hint = NULL;
+    s_pet_eye_l = NULL;
+    s_pet_eye_r = NULL;
+    s_pet_cheek_l = NULL;
+    s_pet_cheek_r = NULL;
     s_pet_purr_until_ms = 0;
+    s_pet_next_purr_ms = 0;
+    s_pet_next_blink_ms = 0;
+    s_pet_blinking = false;
 }
 
 void app_ui_pages_cleanup(void)
 {
     app_ui_pages_cleanup_subpage();
     face_ctx_clear(&s_home_ctx);
+    s_home_focus_pill = NULL;
+    s_home_focus_dot = NULL;
+    s_home_focus_lbl = NULL;
 }

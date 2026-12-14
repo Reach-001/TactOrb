@@ -1,6 +1,8 @@
 #include "bsp_wifi_time.h"
+#include "bsp_ai.h"
 #include "bsp_i2c.h"
 #include "bsp_pins.h"
+#include "bsp_power.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -10,6 +12,7 @@
 #include <time.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_check.h"
 #include "esp_event.h"
@@ -30,8 +33,20 @@ static const char *TAG = "bsp_wifi_time";
 #define WIFI_NVS_NS         "wifi_cfg"
 #define WIFI_NVS_KEY_SSID   "ssid"
 #define WIFI_NVS_KEY_PASS   "pass"
+#define WIFI_NVS_KEY_RING   "nets_v1"
 #define PORTAL_AP_SSID      "TactOrb-Setup"
 #define MIN_VALID_EPOCH     1735689600LL /* 2025-01-01 00:00:00 UTC */
+
+typedef struct {
+    char ssid[33];
+    char pass[65];
+} wifi_cred_t;
+
+typedef struct {
+    uint8_t count;
+    uint8_t active_idx;
+    wifi_cred_t items[BSP_WIFI_SAVED_MAX];
+} wifi_keyring_t;
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static bsp_wifi_time_status_t s_st = {
@@ -39,11 +54,16 @@ static bsp_wifi_time_status_t s_st = {
     .status_msg = "未配置",
 };
 
+static bool s_prepared = false;
 static bool s_inited = false;
+static SemaphoreHandle_t s_init_mu = NULL;
 static bool s_sntp_started = false;
+static wifi_keyring_t s_ring = {0};
 static char s_saved_ssid[33] = {0};
 static char s_saved_pass[65] = {0};
 static int s_retry_cnt = 0;
+static bool s_roam_scan_active = false;
+static bool s_roam_tried = false;
 
 static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
@@ -132,47 +152,159 @@ static void hw_rtc_save_now(void)
     }
 }
 
-/* ================= NVS Wi-Fi Credentials ================= */
+/* ================= NVS Multi-Wi-Fi Keyring ================= */
 
-static void nvs_load_creds(void)
+static void ring_sync_active_locked(void)
 {
-    s_saved_ssid[0] = '\0';
-    s_saved_pass[0] = '\0';
-    nvs_handle_t h;
-    if (nvs_open(WIFI_NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
-    size_t slen = sizeof(s_saved_ssid);
-    size_t plen = sizeof(s_saved_pass);
-    if (nvs_get_str(h, WIFI_NVS_KEY_SSID, s_saved_ssid, &slen) != ESP_OK) {
+    if (s_ring.count == 0) {
+        s_ring.active_idx = 0;
         s_saved_ssid[0] = '\0';
-    }
-    if (nvs_get_str(h, WIFI_NVS_KEY_PASS, s_saved_pass, &plen) != ESP_OK) {
         s_saved_pass[0] = '\0';
+        s_st.has_saved_ssid = false;
+        s_st.saved_count = 0;
+        s_st.ssid[0] = '\0';
+        return;
     }
-    nvs_close(h);
-
-    portENTER_CRITICAL(&s_lock);
+    if (s_ring.active_idx >= s_ring.count) s_ring.active_idx = 0;
+    snprintf(s_saved_ssid, sizeof(s_saved_ssid), "%s", s_ring.items[s_ring.active_idx].ssid);
+    snprintf(s_saved_pass, sizeof(s_saved_pass), "%s", s_ring.items[s_ring.active_idx].pass);
     s_st.has_saved_ssid = (s_saved_ssid[0] != '\0');
+    s_st.saved_count = s_ring.count;
     snprintf(s_st.ssid, sizeof(s_st.ssid), "%s", s_saved_ssid);
-    portEXIT_CRITICAL(&s_lock);
 }
 
-static esp_err_t nvs_save_creds(const char *ssid, const char *pass)
+static esp_err_t nvs_save_ring(void)
 {
     nvs_handle_t h;
     ESP_RETURN_ON_ERROR(nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h), TAG, "nvs_open");
-    esp_err_t err = nvs_set_str(h, WIFI_NVS_KEY_SSID, ssid);
-    if (err == ESP_OK) err = nvs_set_str(h, WIFI_NVS_KEY_PASS, pass ? pass : "");
+    wifi_keyring_t snap;
+    portENTER_CRITICAL(&s_lock);
+    snap = s_ring;
+    portEXIT_CRITICAL(&s_lock);
+
+    esp_err_t err = nvs_set_blob(h, WIFI_NVS_KEY_RING, &snap, sizeof(snap));
+    if (err == ESP_OK && snap.count > 0 && snap.active_idx < snap.count) {
+        /* Mirror active network into legacy keys for backward compatibility */
+        nvs_set_str(h, WIFI_NVS_KEY_SSID, snap.items[snap.active_idx].ssid);
+        nvs_set_str(h, WIFI_NVS_KEY_PASS, snap.items[snap.active_idx].pass);
+    } else if (err == ESP_OK && snap.count == 0) {
+        nvs_erase_key(h, WIFI_NVS_KEY_SSID);
+        nvs_erase_key(h, WIFI_NVS_KEY_PASS);
+    }
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
-    if (err == ESP_OK) {
-        snprintf(s_saved_ssid, sizeof(s_saved_ssid), "%s", ssid);
-        snprintf(s_saved_pass, sizeof(s_saved_pass), "%s", pass ? pass : "");
-        portENTER_CRITICAL(&s_lock);
-        s_st.has_saved_ssid = (s_saved_ssid[0] != '\0');
-        snprintf(s_st.ssid, sizeof(s_st.ssid), "%s", s_saved_ssid);
-        portEXIT_CRITICAL(&s_lock);
-    }
     return err;
+}
+
+static void nvs_load_creds(void)
+{
+    memset(&s_ring, 0, sizeof(s_ring));
+    nvs_handle_t h;
+    bool migrated = false;
+    if (nvs_open(WIFI_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t blen = sizeof(s_ring);
+        if (nvs_get_blob(h, WIFI_NVS_KEY_RING, &s_ring, &blen) == ESP_OK &&
+            blen == sizeof(s_ring) && s_ring.count <= BSP_WIFI_SAVED_MAX) {
+            /* Loaded multi-network keyring */
+        } else {
+            memset(&s_ring, 0, sizeof(s_ring));
+            char old_ssid[33] = {0}, old_pass[65] = {0};
+            size_t slen = sizeof(old_ssid), plen = sizeof(old_pass);
+            if (nvs_get_str(h, WIFI_NVS_KEY_SSID, old_ssid, &slen) == ESP_OK && old_ssid[0]) {
+                if (nvs_get_str(h, WIFI_NVS_KEY_PASS, old_pass, &plen) != ESP_OK) old_pass[0] = '\0';
+                snprintf(s_ring.items[0].ssid, sizeof(s_ring.items[0].ssid), "%s", old_ssid);
+                snprintf(s_ring.items[0].pass, sizeof(s_ring.items[0].pass), "%s", old_pass);
+                s_ring.count = 1;
+                s_ring.active_idx = 0;
+                migrated = true;
+            }
+        }
+        nvs_close(h);
+    }
+
+    portENTER_CRITICAL(&s_lock);
+    ring_sync_active_locked();
+    portEXIT_CRITICAL(&s_lock);
+
+    if (migrated) {
+        nvs_save_ring();
+        ESP_LOGI(TAG, "Migrated legacy Wi-Fi '%s' into multi-network keyring", s_saved_ssid);
+    }
+}
+
+/* Upsert SSID into keyring at index 0 (MRU). If pass == NULL and SSID exists, keep saved password. */
+static esp_err_t nvs_save_creds(const char *ssid, const char *pass)
+{
+    if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
+
+    portENTER_CRITICAL(&s_lock);
+    int found = -1;
+    for (int i = 0; i < (int)s_ring.count; i++) {
+        if (strcmp(s_ring.items[i].ssid, ssid) == 0) {
+            found = i;
+            break;
+        }
+    }
+
+    wifi_cred_t entry = {0};
+    snprintf(entry.ssid, sizeof(entry.ssid), "%s", ssid);
+    if (pass != NULL) {
+        snprintf(entry.pass, sizeof(entry.pass), "%s", pass);
+    } else if (found >= 0) {
+        snprintf(entry.pass, sizeof(entry.pass), "%s", s_ring.items[found].pass);
+    }
+
+    if (found >= 0) {
+        for (int i = found; i > 0; i--) {
+            s_ring.items[i] = s_ring.items[i - 1];
+        }
+        s_ring.items[0] = entry;
+    } else {
+        int move = (s_ring.count < BSP_WIFI_SAVED_MAX) ? (int)s_ring.count : (BSP_WIFI_SAVED_MAX - 1);
+        for (int i = move; i > 0; i--) {
+            s_ring.items[i] = s_ring.items[i - 1];
+        }
+        s_ring.items[0] = entry;
+        if (s_ring.count < BSP_WIFI_SAVED_MAX) s_ring.count++;
+    }
+    s_ring.active_idx = 0;
+    ring_sync_active_locked();
+    portEXIT_CRITICAL(&s_lock);
+
+    return nvs_save_ring();
+}
+
+static bool ring_has_ssid(const char *ssid)
+{
+    if (!ssid || !ssid[0]) return false;
+    bool found = false;
+    portENTER_CRITICAL(&s_lock);
+    for (int i = 0; i < (int)s_ring.count; i++) {
+        if (strcmp(s_ring.items[i].ssid, ssid) == 0) {
+            found = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return found;
+}
+
+static void ring_promote_active_to_mru(void)
+{
+    bool changed = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_ring.count > 1 && s_ring.active_idx > 0 && s_ring.active_idx < s_ring.count) {
+        wifi_cred_t cur = s_ring.items[s_ring.active_idx];
+        for (int i = s_ring.active_idx; i > 0; i--) {
+            s_ring.items[i] = s_ring.items[i - 1];
+        }
+        s_ring.items[0] = cur;
+        s_ring.active_idx = 0;
+        ring_sync_active_locked();
+        changed = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (changed) nvs_save_ring();
 }
 
 /* ================= SNTP Time Sync ================= */
@@ -244,6 +376,7 @@ static void wifi_apply_sta_and_connect(void)
     wcfg.sta.pmf_cfg.required = false;
 
     s_retry_cnt = 0;
+    s_roam_scan_active = false;
     portENTER_CRITICAL(&s_lock);
     if (s_st.state != BSP_WIFI_STATE_PORTAL) {
         s_st.state = BSP_WIFI_STATE_CONNECTING;
@@ -256,25 +389,82 @@ static void wifi_apply_sta_and_connect(void)
     ESP_LOGI(TAG, "Connecting STA to '%s'...", s_saved_ssid);
 }
 
+static void wifi_roam_pick_from_scan(void)
+{
+    uint16_t ap_num = 0;
+    esp_wifi_scan_get_ap_num(&ap_num);
+    if (ap_num > 16) ap_num = 16;
+    wifi_ap_record_t recs[16];
+    uint16_t fetch = ap_num;
+    if (fetch > 0) esp_wifi_scan_get_ap_records(&fetch, recs);
+
+    int best_idx = -1;
+    int best_rssi = -127;
+    portENTER_CRITICAL(&s_lock);
+    for (uint16_t a = 0; a < fetch; a++) {
+        if (recs[a].ssid[0] == '\0') continue;
+        for (int i = 0; i < (int)s_ring.count; i++) {
+            if (strcmp(s_ring.items[i].ssid, (const char *)recs[a].ssid) == 0) {
+                /* Prefer strongest visible saved network (excluding the one that just failed if another exists) */
+                int score = (int)recs[a].rssi + (i == (int)s_ring.active_idx ? -40 : 0);
+                if (best_idx < 0 || score > best_rssi) {
+                    best_idx = i;
+                    best_rssi = score;
+                }
+            }
+        }
+    }
+    if (best_idx >= 0) {
+        s_ring.active_idx = (uint8_t)best_idx;
+        ring_sync_active_locked();
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    if (best_idx >= 0) {
+        ESP_LOGI(TAG, "Auto-roaming to remembered Wi-Fi '%s'", s_saved_ssid);
+        wifi_apply_sta_and_connect();
+    } else {
+        portENTER_CRITICAL(&s_lock);
+        if (s_st.state != BSP_WIFI_STATE_PORTAL) {
+            s_st.state = BSP_WIFI_STATE_FAILED;
+            snprintf(s_st.status_msg, sizeof(s_st.status_msg), "连接失败");
+        }
+        portEXIT_CRITICAL(&s_lock);
+    }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        s_roam_tried = false;
         if (s_saved_ssid[0] != '\0' && s_st.state != BSP_WIFI_STATE_PORTAL) {
             wifi_apply_sta_and_connect();
         }
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        if (s_roam_scan_active) {
+            s_roam_scan_active = false;
+            if (s_st.state != BSP_WIFI_STATE_PORTAL) {
+                wifi_roam_pick_from_scan();
+            }
+        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         bool in_portal = false;
+        uint8_t saved_cnt = 0;
         portENTER_CRITICAL(&s_lock);
         in_portal = (s_st.state == BSP_WIFI_STATE_PORTAL);
+        saved_cnt = s_ring.count;
         if (!in_portal) {
             s_st.ip_str[0] = '\0';
             if (s_saved_ssid[0] == '\0') {
                 s_st.state = BSP_WIFI_STATE_UNCONFIGURED;
                 snprintf(s_st.status_msg, sizeof(s_st.status_msg), "未配置");
-            } else if (s_retry_cnt < 5) {
+            } else if (s_retry_cnt < 3) {
                 s_st.state = BSP_WIFI_STATE_CONNECTING;
                 snprintf(s_st.status_msg, sizeof(s_st.status_msg), "重连中…");
+            } else if (saved_cnt > 1 && !s_roam_tried) {
+                s_st.state = BSP_WIFI_STATE_CONNECTING;
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "切换网络…");
             } else {
                 s_st.state = BSP_WIFI_STATE_FAILED;
                 snprintf(s_st.status_msg, sizeof(s_st.status_msg), "连接失败");
@@ -282,13 +472,23 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
         portEXIT_CRITICAL(&s_lock);
 
-        if (!in_portal && s_saved_ssid[0] != '\0' && s_retry_cnt < 5) {
-            s_retry_cnt++;
-            esp_wifi_connect();
+        if (!in_portal && s_saved_ssid[0] != '\0') {
+            if (s_retry_cnt < 3) {
+                s_retry_cnt++;
+                esp_wifi_connect();
+            } else if (saved_cnt > 1 && !s_roam_tried && !s_roam_scan_active) {
+                s_roam_tried = true;
+                s_roam_scan_active = true;
+                wifi_scan_config_t scfg = { .show_hidden = false };
+                if (esp_wifi_scan_start(&scfg, false) != ESP_OK) {
+                    s_roam_scan_active = false;
+                }
+            }
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         s_retry_cnt = 0;
+        s_roam_tried = false;
         portENTER_CRITICAL(&s_lock);
         snprintf(s_st.ip_str, sizeof(s_st.ip_str), IPSTR, IP2STR(&ev->ip_info.ip));
         if (s_st.state != BSP_WIFI_STATE_PORTAL) {
@@ -296,6 +496,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             snprintf(s_st.status_msg, sizeof(s_st.status_msg), "已连接");
         }
         portEXIT_CRITICAL(&s_lock);
+        ring_promote_active_to_mru();
         ESP_LOGI(TAG, "Wi-Fi got IP: %s", s_st.ip_str);
         sntp_start_or_restart();
     }
@@ -371,37 +572,69 @@ static const char PORTAL_HTML[] =
 "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
 "<title>TactOrb Wi-Fi 配网</title><style>"
-"body{margin:0;background:#121216;color:#f3effa;font-family:system-ui,-apple-system,sans-serif;padding:24px 18px}"
-".card{max-width:400px;margin:auto;background:#1e1d26;border-radius:24px;padding:22px}"
-"h1{font-size:22px;margin:0 0 6px;color:#c8b9f4}p{font-size:13px;color:#ada8b8;margin:0 0 18px}"
+"body{margin:0;background:#121216;color:#f3effa;font-family:system-ui,-apple-system,sans-serif;padding:22px 16px}"
+".card{max-width:400px;margin:auto;background:#1e1d26;border-radius:24px;padding:20px}"
+"h1{font-size:21px;margin:0 0 6px;color:#c8b9f4}p{font-size:13px;color:#ada8b8;margin:0 0 14px}"
 "label{display:block;font-size:13px;color:#ada8b8;margin:12px 0 6px}"
 "input,select{width:100%;box-sizing:border-box;padding:12px 14px;border-radius:14px;border:1px solid #353344;"
 "background:#131318;color:#f3effa;font-size:15px}"
-"button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:16px;background:#c8b9f4;color:#2b2245;"
+"button{width:100%;margin-top:14px;padding:13px;border:0;border-radius:16px;background:#c8b9f4;color:#2b2245;"
 "font-size:16px;font-weight:700;cursor:pointer}"
 ".sub{background:#2c2a38;color:#f3effa;margin-top:10px;font-weight:500;font-size:14px}"
+".saved{margin:10px 0 14px;display:flex;flex-direction:column;gap:8px}"
+".srow{display:flex;align-items:center;justify-content:space-between;background:#15141c;padding:10px 12px;border-radius:14px;gap:8px}"
+".sname{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}"
+".sbtn{width:auto;margin:0;padding:6px 12px;border-radius:10px;font-size:12px}"
+".sdel{background:#3a2330;color:#f3a8c3}"
 "#st{font-size:12px;color:#d4e5b6;margin-top:12px;min-height:18px}"
 "</style></head><body><div class='card'>"
 "<h1>TactOrb Wi-Fi</h1>"
-"<p>选择 2.4GHz Wi-Fi 后保存，设备将自动连接网络。</p>"
+"<p>已配置过的网络会自动记住，下次可一键重连或自动漫游。</p>"
+"<div id='savedBox' style='display:none'><label>已记住的 Wi-Fi</label><div id='savedList' class='saved'></div></div>"
 "<form method='POST' action='/save' onsubmit=\"document.getElementById('ts').value=Math.floor(Date.now()/1000)\">"
 "<label>附近 2.4GHz Wi-Fi</label>"
-"<select id='list' onchange=\"if(this.value)document.getElementById('ssid').value=this.value\">"
+"<select id='list' onchange=\"pickNet(this)\">"
 "<option value=''>点击下方扫描或手动输入</option></select>"
 "<button type='button' class='sub' onclick='scan()'>扫描附近 Wi-Fi</button>"
 "<label>Wi-Fi 名称 (SSID)</label>"
 "<input id='ssid' name='ssid' required maxlength='32' placeholder='输入 2.4GHz Wi-Fi 名称'>"
 "<label>Wi-Fi 密码</label>"
-"<input id='pass' name='pass' type='password' maxlength='64' placeholder='开放网络可留空'>"
+"<input id='pass' name='pass' type='password' maxlength='64' placeholder='开放网络可留空；已存网络留空沿用原密码'>"
 "<input id='ts' name='ts' type='hidden' value='0'>"
 "<button type='submit'>保存并连接</button></form>"
+"<hr style='border:0;border-top:1px solid #2e2c3a;margin:18px 0 12px'>"
+"<label>AI 小智服务器地址 (OTA 或 ws://)</label>"
+"<input id='ai_url' maxlength='180' placeholder='http://8.137.126.255:8003/xiaozhi/ota/'>"
+"<div style='display:flex;gap:8px;margin-top:8px'>"
+"<button type='button' class='sub' style='margin:0;padding:8px;font-size:12px' onclick=\"setAi('http://8.137.126.255:8003/xiaozhi/ota/')\">阿里云自建</button>"
+"<button type='button' class='sub' style='margin:0;padding:8px;font-size:12px' onclick=\"setAi('https://api.tenclass.net/xiaozhi/ota/')\">官方云</button>"
+"<button type='button' class='sbtn' style='padding:8px 14px;font-size:12px' onclick='saveAi()'>保存 AI 地址</button>"
+"</div>"
 "<div id='st'></div></div><script>"
+"function pickNet(el){if(el.value)document.getElementById('ssid').value=el.value;}"
+"function setAi(u){document.getElementById('ai_url').value=u;}"
+"async function loadAi(){try{const r=await fetch('/ai_cfg');const j=await r.json();document.getElementById('ai_url').value=j.url||'';}catch(e){}}"
+"async function saveAi(){const u=document.getElementById('ai_url').value.trim();const st=document.getElementById('st');"
+"const r=await fetch('/ai_save',{method:'POST',body:new URLSearchParams({url:u})});st.textContent=r.ok?'AI 地址已保存':'AI 地址保存失败';}"
+"async function loadSaved(){try{const r=await fetch('/saved');const a=await r.json();"
+"const box=document.getElementById('savedBox'),list=document.getElementById('savedList');"
+"if(!a.length){box.style.display='none';return;}box.style.display='block';list.innerHTML='';"
+"a.forEach(x=>{const d=document.createElement('div');d.className='srow';"
+"const n=document.createElement('span');n.className='sname';n.textContent=(x.cur?'● ':'')+x.s;"
+"const c=document.createElement('button');c.type='button';c.className='sbtn';c.textContent='连接';"
+"c.onclick=()=>connSaved(x.s);"
+"const del=document.createElement('button');del.type='button';del.className='sbtn sdel';del.textContent='删除';"
+"del.onclick=()=>delSaved(x.s);d.append(n,c,del);list.appendChild(d);});}catch(e){}}"
+"async function connSaved(s){const f=new URLSearchParams({ssid:s,ts:String(Math.floor(Date.now()/1000))});"
+"const r=await fetch('/connect',{method:'POST',body:f});document.body.innerHTML=await r.text();}"
+"async function delSaved(s){await fetch('/delete',{method:'POST',body:new URLSearchParams({ssid:s})});loadSaved();}"
 "async function scan(){const st=document.getElementById('st'),sel=document.getElementById('list');"
 "st.textContent='正在扫描附近网络...';try{const r=await fetch('/scan');const a=await r.json();"
 "sel.innerHTML='<option value=\"\">请选择网络 ('+a.length+')</option>';"
-"a.forEach(x=>{const o=document.createElement('option');o.value=x.s;o.textContent=x.s+' ('+x.r+'dBm)';sel.appendChild(o)});"
+"a.forEach(x=>{const o=document.createElement('option');o.value=x.s;"
+"o.textContent=(x.k?'★ ':'')+x.s+' ('+x.r+'dBm)'+(x.k?' · 已记住':'');sel.appendChild(o)});"
 "st.textContent='扫描完成';}catch(e){st.textContent='扫描失败，请手动输入';}}"
-"scan();</script></body></html>";
+"loadSaved();loadAi();scan();</script></body></html>";
 
 static int hex_val(char c)
 {
@@ -494,8 +727,9 @@ static esp_err_t http_scan_get(httpd_req_t *req)
             esc[ep++] = c;
         }
         esc[ep] = '\0';
-        int n = snprintf(json + pos, 1024 - pos, "%s{\"s\":\"%s\",\"r\":%d}",
-                         first ? "" : ",", esc, (int)recs[i].rssi);
+        bool known = ring_has_ssid((const char *)recs[i].ssid);
+        int n = snprintf(json + pos, 1024 - pos, "%s{\"s\":\"%s\",\"r\":%d,\"k\":%d}",
+                         first ? "" : ",", esc, (int)recs[i].rssi, known ? 1 : 0);
         if (n < 0 || pos + (size_t)n >= 1022) break;
         pos += (size_t)n;
         first = false;
@@ -515,6 +749,69 @@ static void portal_stop_timer_cb(void *arg)
     bsp_wifi_time_stop_portal();
 }
 
+static esp_err_t http_saved_get(httpd_req_t *req)
+{
+    wifi_keyring_t snap;
+    portENTER_CRITICAL(&s_lock);
+    snap = s_ring;
+    portEXIT_CRITICAL(&s_lock);
+
+    char *json = malloc(768);
+    if (!json) return httpd_resp_send_500(req);
+    size_t pos = 0;
+    json[pos++] = '[';
+    for (uint8_t i = 0; i < snap.count; i++) {
+        char esc[68];
+        size_t ep = 0;
+        for (size_t k = 0; snap.items[i].ssid[k] && ep + 2 < sizeof(esc); k++) {
+            char c = snap.items[i].ssid[k];
+            if (c == '"' || c == '\\') esc[ep++] = '\\';
+            esc[ep++] = c;
+        }
+        esc[ep] = '\0';
+        int n = snprintf(json + pos, 768 - pos, "%s{\"s\":\"%s\",\"cur\":%s}",
+                         i == 0 ? "" : ",", esc, (i == snap.active_idx) ? "true" : "false");
+        if (n < 0 || pos + (size_t)n >= 766) break;
+        pos += (size_t)n;
+    }
+    json[pos++] = ']';
+    json[pos] = '\0';
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, json, pos);
+    free(json);
+    return err;
+}
+
+static void portal_schedule_stop(void)
+{
+    if (!s_portal_stop_timer) {
+        esp_timer_create_args_t ta = {
+            .callback = portal_stop_timer_cb,
+            .name = "portal_stop",
+        };
+        esp_timer_create(&ta, &s_portal_stop_timer);
+    }
+    if (s_portal_stop_timer) {
+        esp_timer_stop(s_portal_stop_timer);
+        esp_timer_start_once(s_portal_stop_timer, 1200000ULL);
+    }
+}
+
+static void portal_apply_ts(const char *ts_str)
+{
+    long long ts = strtoll(ts_str, NULL, 10);
+    if (ts >= MIN_VALID_EPOCH) {
+        struct timeval tv = { .tv_sec = (time_t)ts, .tv_usec = 0 };
+        settimeofday(&tv, NULL);
+        portENTER_CRITICAL(&s_lock);
+        s_st.time_synced = true;
+        s_st.sync_seq++;
+        portEXIT_CRITICAL(&s_lock);
+        hw_rtc_save_now();
+        ESP_LOGI(TAG, "Clock synced from phone browser timestamp=%lld", ts);
+    }
+}
+
 static esp_err_t http_save_post(httpd_req_t *req)
 {
     char body[384];
@@ -531,46 +828,101 @@ static esp_err_t http_save_post(httpd_req_t *req)
     form_get_field(body, "pass", pass, sizeof(pass));
     form_get_field(body, "ts", ts_str, sizeof(ts_str));
 
-    /* Apply phone's browser timestamp immediately so clock is accurate right away */
-    long long ts = strtoll(ts_str, NULL, 10);
-    if (ts >= MIN_VALID_EPOCH) {
-        struct timeval tv = { .tv_sec = (time_t)ts, .tv_usec = 0 };
-        settimeofday(&tv, NULL);
-        portENTER_CRITICAL(&s_lock);
-        s_st.time_synced = true;
-        s_st.sync_seq++;
-        portEXIT_CRITICAL(&s_lock);
-        hw_rtc_save_now();
-        ESP_LOGI(TAG, "Clock synced from phone browser timestamp=%lld", ts);
-    }
-
+    portal_apply_ts(ts_str);
     if (ssid[0] == '\0') {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty SSID");
     }
-    nvs_save_creds(ssid, pass);
+    /* If SSID is already remembered and password left blank, reuse saved password */
+    const char *save_pass = (pass[0] == '\0' && ring_has_ssid(ssid)) ? NULL : pass;
+    nvs_save_creds(ssid, save_pass);
 
     const char *ok_html =
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{background:#121216;color:#f3effa;font-family:system-ui;text-align:center;padding:60px 20px}"
         "h2{color:#d4e5b6}</style></head><body><h2>配置已保存</h2>"
-        "<p>TactOrb 正在连接 Wi-Fi，您可以关闭此页面。</p></body></html>";
+        "<p>TactOrb 已记住此网络并正在连接，您可以关闭此页面。</p></body></html>";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_send(req, ok_html, HTTPD_RESP_USE_STRLEN);
 
-    /* Stop portal and switch to STA 1.2s later so the HTTP response finishes cleanly */
-    if (!s_portal_stop_timer) {
-        esp_timer_create_args_t ta = {
-            .callback = portal_stop_timer_cb,
-            .name = "portal_stop",
-        };
-        esp_timer_create(&ta, &s_portal_stop_timer);
-    }
-    if (s_portal_stop_timer) {
-        esp_timer_stop(s_portal_stop_timer);
-        esp_timer_start_once(s_portal_stop_timer, 1200000ULL);
-    }
+    portal_schedule_stop();
     return ESP_OK;
+}
+
+static esp_err_t http_connect_post(httpd_req_t *req)
+{
+    char body[256];
+    int total = req->content_len;
+    if (total <= 0 || total >= (int)sizeof(body)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+    }
+    int r = httpd_req_recv(req, body, total);
+    if (r <= 0) return httpd_resp_send_500(req);
+    body[r] = '\0';
+
+    char ssid[33] = {0}, ts_str[24] = {0};
+    form_get_field(body, "ssid", ssid, sizeof(ssid));
+    form_get_field(body, "ts", ts_str, sizeof(ts_str));
+    portal_apply_ts(ts_str);
+    if (!ssid[0] || !ring_has_ssid(ssid)) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not saved");
+    }
+    nvs_save_creds(ssid, NULL); /* keep remembered password, promote to active MRU */
+
+    const char *ok_html =
+        "<div style='text-align:center;padding:60px 20px;font-family:system-ui'>"
+        "<h2 style='color:#d4e5b6'>正在切换网络</h2>"
+        "<p style='color:#ada8b8'>TactOrb 正在使用已记住的密码连接，您可以关闭此页面。</p></div>";
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_send(req, ok_html, HTTPD_RESP_USE_STRLEN);
+    portal_schedule_stop();
+    return ESP_OK;
+}
+
+static esp_err_t http_ai_cfg_get(httpd_req_t *req)
+{
+    char url[200] = {0};
+    bsp_ai_get_server_url(url, sizeof(url));
+    char json[256];
+    snprintf(json, sizeof(json), "{\"url\":\"%s\"}", url);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t http_ai_save_post(httpd_req_t *req)
+{
+    char body[320];
+    int total = req->content_len;
+    if (total < 0 || total >= (int)sizeof(body)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+    }
+    int r = (total > 0) ? httpd_req_recv(req, body, total) : 0;
+    if (r < 0) return httpd_resp_send_500(req);
+    body[r] = '\0';
+
+    char url[200] = {0};
+    form_get_field(body, "url", url, sizeof(url));
+    esp_err_t err = bsp_ai_set_server_url(url);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, err == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false}", HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t http_delete_post(httpd_req_t *req)
+{
+    char body[192];
+    int total = req->content_len;
+    if (total <= 0 || total >= (int)sizeof(body)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+    }
+    int r = httpd_req_recv(req, body, total);
+    if (r <= 0) return httpd_resp_send_500(req);
+    body[r] = '\0';
+
+    char ssid[33] = {0};
+    form_get_field(body, "ssid", ssid, sizeof(ssid));
+    if (ssid[0]) bsp_wifi_time_forget_ssid(ssid);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t http_404_redirect(httpd_req_t *req, httpd_err_code_t err)
@@ -581,9 +933,9 @@ static esp_err_t http_404_redirect(httpd_req_t *req, httpd_err_code_t err)
 
 /* ================= Public API ================= */
 
-esp_err_t bsp_wifi_time_init(void)
+esp_err_t bsp_wifi_time_prepare(void)
 {
-    if (s_inited) return ESP_OK;
+    if (s_prepared) return ESP_OK;
 
     /* Always configure China Standard Time (UTC+8) first */
     setenv("TZ", "CST-8", 1);
@@ -595,30 +947,87 @@ esp_err_t bsp_wifi_time_init(void)
     /* 2. Load saved Wi-Fi credentials from NVS */
     nvs_load_creds();
 
+    portENTER_CRITICAL(&s_lock);
+    if (s_saved_ssid[0] != '\0' && s_st.state == BSP_WIFI_STATE_UNCONFIGURED) {
+        s_st.state = BSP_WIFI_STATE_CONNECTING;
+        snprintf(s_st.status_msg, sizeof(s_st.status_msg), "等待连网…");
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    s_prepared = true;
+    ESP_LOGI(TAG, "bsp_wifi_time prepared (zero-RF, saved_ssid='%s', hw_rtc=%d)",
+             s_saved_ssid, (int)s_st.has_hw_rtc);
+    return ESP_OK;
+}
+
+esp_err_t bsp_wifi_time_init(void)
+{
+    if (s_inited) return ESP_OK;
+
+    if (!s_init_mu) {
+        SemaphoreHandle_t m = xSemaphoreCreateMutex();
+        portENTER_CRITICAL(&s_lock);
+        if (!s_init_mu) {
+            s_init_mu = m;
+            m = NULL;
+        }
+        portEXIT_CRITICAL(&s_lock);
+        if (m) vSemaphoreDelete(m);
+    }
+    if (s_init_mu) xSemaphoreTake(s_init_mu, portMAX_DELAY);
+
+    if (s_inited) {
+        if (s_init_mu) xSemaphoreGive(s_init_mu);
+        return ESP_OK;
+    }
+
+    bsp_wifi_time_prepare();
+
     /* 3. Init TCP/IP & default event loop (idempotent if already created) */
     esp_err_t err = esp_netif_init();
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) goto out;
     err = esp_event_loop_create_default();
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) goto out;
 
     s_sta_netif = esp_netif_create_default_wifi_sta();
     s_ap_netif = esp_netif_create_default_wifi_ap();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "esp_wifi_init");
-    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL),
-                        TAG, "reg WIFI_EVENT");
-    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL),
-                        TAG, "reg IP_EVENT");
+    err = esp_wifi_init(&cfg);
+    if (err != ESP_OK) goto out;
+    err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
+    if (err != ESP_OK) goto out;
+    err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
+    if (err != ESP_OK) goto out;
 
-    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "set_storage");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set_mode STA");
-    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "esp_wifi_start");
+    err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    if (err != ESP_OK) goto out;
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) goto out;
+    err = esp_wifi_start();
+    if (err != ESP_OK) goto out;
+
+    /* Cap Wi-Fi peak TX power (0.25 dBm/step) to reduce brownout-inducing RF surges:
+     * 15 dBm (60) on low battery (<3.65V), 17 dBm (68) normal (plenty for indoor APs). */
+    bsp_battery_info_t bat = {0};
+    int8_t tx_qdbm = 68;
+    if (bsp_power_read_battery(&bat) == ESP_OK &&
+        bat.voltage_mv >= 1500 && bat.voltage_mv < 3650) {
+        tx_qdbm = 60;
+    }
+    esp_wifi_set_max_tx_power(tx_qdbm);
 
     s_inited = true;
-    ESP_LOGI(TAG, "bsp_wifi_time initialized (saved_ssid='%s', hw_rtc=%d)",
-             s_saved_ssid, (int)s_st.has_hw_rtc);
-    return ESP_OK;
+    ESP_LOGI(TAG, "bsp_wifi_time initialized (saved_ssid='%s', hw_rtc=%d, max_tx=%.2fdBm)",
+             s_saved_ssid, (int)s_st.has_hw_rtc, (float)tx_qdbm * 0.25f);
+    err = ESP_OK;
+
+out:
+    if (s_init_mu) xSemaphoreGive(s_init_mu);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "bsp_wifi_time_init failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 esp_err_t bsp_wifi_time_start_portal(void)
@@ -652,17 +1061,27 @@ esp_err_t bsp_wifi_time_start_portal(void)
 
     /* Start HTTP server */
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
-    hcfg.max_uri_handlers = 8;
+    hcfg.max_uri_handlers = 14;
     hcfg.lru_purge_enable = true;
     if (httpd_start(&s_httpd, &hcfg) == ESP_OK) {
         static const httpd_uri_t uri_root = { .uri = "/", .method = HTTP_GET, .handler = http_root_get };
         static const httpd_uri_t uri_scan = { .uri = "/scan", .method = HTTP_GET, .handler = http_scan_get };
+        static const httpd_uri_t uri_saved = { .uri = "/saved", .method = HTTP_GET, .handler = http_saved_get };
+        static const httpd_uri_t uri_ai_cfg = { .uri = "/ai_cfg", .method = HTTP_GET, .handler = http_ai_cfg_get };
         static const httpd_uri_t uri_save = { .uri = "/save", .method = HTTP_POST, .handler = http_save_post };
+        static const httpd_uri_t uri_ai_save = { .uri = "/ai_save", .method = HTTP_POST, .handler = http_ai_save_post };
+        static const httpd_uri_t uri_conn = { .uri = "/connect", .method = HTTP_POST, .handler = http_connect_post };
+        static const httpd_uri_t uri_del  = { .uri = "/delete", .method = HTTP_POST, .handler = http_delete_post };
         static const httpd_uri_t uri_204  = { .uri = "/generate_204", .method = HTTP_GET, .handler = http_redirect_portal };
         static const httpd_uri_t uri_ios  = { .uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = http_root_get };
         httpd_register_uri_handler(s_httpd, &uri_root);
         httpd_register_uri_handler(s_httpd, &uri_scan);
+        httpd_register_uri_handler(s_httpd, &uri_saved);
+        httpd_register_uri_handler(s_httpd, &uri_ai_cfg);
         httpd_register_uri_handler(s_httpd, &uri_save);
+        httpd_register_uri_handler(s_httpd, &uri_ai_save);
+        httpd_register_uri_handler(s_httpd, &uri_conn);
+        httpd_register_uri_handler(s_httpd, &uri_del);
         httpd_register_uri_handler(s_httpd, &uri_204);
         httpd_register_uri_handler(s_httpd, &uri_ios);
         httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, http_404_redirect);
@@ -706,29 +1125,104 @@ esp_err_t bsp_wifi_time_sync_now(void)
     return ESP_OK;
 }
 
+size_t bsp_wifi_time_get_saved_count(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    size_t c = s_ring.count;
+    portEXIT_CRITICAL(&s_lock);
+    return c;
+}
+
+bool bsp_wifi_time_get_saved_ssid(size_t idx, char *out_ssid, size_t out_sz)
+{
+    if (!out_ssid || out_sz == 0) return false;
+    bool ok = false;
+    portENTER_CRITICAL(&s_lock);
+    if (idx < s_ring.count) {
+        snprintf(out_ssid, out_sz, "%s", s_ring.items[idx].ssid);
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return ok;
+}
+
+esp_err_t bsp_wifi_time_connect_saved(size_t idx)
+{
+    bool valid = false;
+    portENTER_CRITICAL(&s_lock);
+    if (idx < s_ring.count) {
+        s_ring.active_idx = (uint8_t)idx;
+        ring_sync_active_locked();
+        valid = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (!valid) return ESP_ERR_INVALID_ARG;
+
+    nvs_save_ring();
+    s_roam_tried = false;
+    if (s_httpd) {
+        return bsp_wifi_time_stop_portal();
+    }
+    if (s_inited) {
+        esp_wifi_disconnect();
+        wifi_apply_sta_and_connect();
+    }
+    return ESP_OK;
+}
+
+esp_err_t bsp_wifi_time_forget_ssid(const char *ssid)
+{
+    if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
+    bool removed = false;
+    bool was_active = false;
+    uint8_t remain = 0;
+
+    portENTER_CRITICAL(&s_lock);
+    for (int i = 0; i < (int)s_ring.count; i++) {
+        if (strcmp(s_ring.items[i].ssid, ssid) == 0) {
+            was_active = (i == (int)s_ring.active_idx);
+            for (int j = i; j + 1 < (int)s_ring.count; j++) {
+                s_ring.items[j] = s_ring.items[j + 1];
+            }
+            s_ring.count--;
+            if (s_ring.active_idx >= s_ring.count) s_ring.active_idx = 0;
+            else if (i < (int)s_ring.active_idx) s_ring.active_idx--;
+            ring_sync_active_locked();
+            remain = s_ring.count;
+            removed = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (!removed) return ESP_ERR_NOT_FOUND;
+
+    nvs_save_ring();
+    if (was_active && !s_httpd && s_inited) {
+        esp_wifi_disconnect();
+        if (remain > 0) {
+            s_roam_tried = false;
+            wifi_apply_sta_and_connect();
+        } else {
+            portENTER_CRITICAL(&s_lock);
+            s_st.ip_str[0] = '\0';
+            s_st.state = BSP_WIFI_STATE_UNCONFIGURED;
+            snprintf(s_st.status_msg, sizeof(s_st.status_msg), "未配置");
+            portEXIT_CRITICAL(&s_lock);
+        }
+    }
+    ESP_LOGI(TAG, "Forgot saved Wi-Fi '%s' (remaining=%u)", ssid, (unsigned)remain);
+    return ESP_OK;
+}
+
 esp_err_t bsp_wifi_time_forget(void)
 {
-    nvs_handle_t h;
-    if (nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    s_saved_ssid[0] = '\0';
-    s_saved_pass[0] = '\0';
-    if (s_httpd) {
-        bsp_wifi_time_stop_portal();
-    } else if (s_inited) {
-        esp_wifi_disconnect();
-    }
+    char cur[33] = {0};
     portENTER_CRITICAL(&s_lock);
-    s_st.has_saved_ssid = false;
-    s_st.ssid[0] = '\0';
-    s_st.ip_str[0] = '\0';
-    s_st.state = BSP_WIFI_STATE_UNCONFIGURED;
-    snprintf(s_st.status_msg, sizeof(s_st.status_msg), "未配置");
+    snprintf(cur, sizeof(cur), "%s", s_saved_ssid);
     portEXIT_CRITICAL(&s_lock);
-    ESP_LOGI(TAG, "Saved Wi-Fi credentials cleared");
+    if (cur[0]) {
+        return bsp_wifi_time_forget_ssid(cur);
+    }
     return ESP_OK;
 }
 

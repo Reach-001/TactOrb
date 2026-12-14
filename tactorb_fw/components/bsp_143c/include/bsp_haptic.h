@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define BSP_HAPTIC_GAIN_MIN 20
+#define BSP_HAPTIC_GAIN_MIN 15
 #define BSP_HAPTIC_GAIN_MAX 100
 
 typedef enum {

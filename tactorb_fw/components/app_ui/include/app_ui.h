@@ -68,11 +68,21 @@ void app_ui_nav_go(app_ui_page_t page, const char *param);
 /** Go back one level in the navigation stack (from a back button). */
 void app_ui_nav_back(void);
 
+/** Return from EDIT to HOME with a smooth 50% -> 100% full-face expand animation. */
+void app_ui_nav_back_expand(void);
+
 /** Rebuild the persistent HOME watch face (e.g. after applying a new face). */
 void app_ui_rebuild_home(void);
 
 /** Notify app_ui when the user changes brightness (keeps AOD restore in sync). */
 void app_ui_notify_brightness(uint8_t pct);
+
+/** Notify app_ui of user activity on custom full-screen pages (resets idle timer). */
+void app_ui_notify_activity(void);
+
+/** Interactive horizontal page drag & release helpers for pages owning their hit layer. */
+void app_ui_drag_page_x(int16_t dx);
+void app_ui_finish_drag_page_x(int8_t dir, bool commit);
 
 /** Request HOME (from the BOOT short-press handler in main.c).
  * Safe to call from ANY task: it only sets a flag, the UI tick

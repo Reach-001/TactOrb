@@ -33,6 +33,7 @@ static bool s_color_inflight = false;
 static lv_disp_draw_buf_t s_draw_buf;
 static lv_disp_drv_t s_disp_drv;
 static lv_disp_t *s_lv_disp = NULL;
+static bool s_touch_registered = false;
 static SemaphoreHandle_t s_lvgl_mutex = NULL;
 static esp_timer_handle_t s_lvgl_tick_timer = NULL;
 
@@ -269,6 +270,13 @@ static void lvgl_port_task(void *arg)
 esp_err_t bsp_display_init(void)
 {
     if (s_lv_disp != NULL) {
+        if (!s_touch_registered && bsp_touch_is_ready()) {
+            if (bsp_display_lock(200)) {
+                bsp_touch_register_lvgl(s_lv_disp);
+                s_touch_registered = true;
+                bsp_display_unlock();
+            }
+        }
         return ESP_OK;
     }
 
@@ -298,6 +306,7 @@ esp_err_t bsp_display_init(void)
 
     if (bsp_touch_is_ready()) {
         bsp_touch_register_lvgl(s_lv_disp);
+        s_touch_registered = true;
     }
 
     const esp_timer_create_args_t tick_args = {

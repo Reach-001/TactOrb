@@ -14,6 +14,7 @@
 #include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -28,6 +29,7 @@ static bsp_nfc_status_t s_st = {
     .mode = BSP_NFC_MODE_CARD1,
     .state = BSP_NFC_STATE_PASSIVE,
     .status_msg = "Passive CUID Card 1",
+    .last_passive_mode = BSP_NFC_MODE_CARD1,
 };
 static volatile bsp_nfc_mode_t s_req_mode = BSP_NFC_MODE_CARD1;
 static volatile bool s_mode_dirty = false;
@@ -616,11 +618,19 @@ static void ce_handle_apdu(const uint8_t *capdu, size_t capdu_len)
         uint16_t n = le < avail ? le : avail;
         ce_send_rapdu(&file[offset], n, 0x9000);
         if (s_ce_selected_file == 0xE104) {
+            bool first_read_this_tap = false;
             portENTER_CRITICAL(&s_nfc_lock);
-            s_st.ce_ndef_read = true;
+            if (!s_st.ce_ndef_read) {
+                s_st.ce_ndef_read = true;
+                s_st.ce_read_count++;
+                first_read_this_tap = true;
+            }
             portEXIT_CRITICAL(&s_nfc_lock);
             nfc_set_msg(BSP_NFC_STATE_CARD_FOUND, "NDEF URL read by phone!");
-            ESP_LOGI(TAG, "NFC CE: phone read NDEF (%u bytes @%u)", (unsigned)n, (unsigned)offset);
+            if (first_read_this_tap) {
+                ESP_LOGI(TAG, "NFC CE: phone read NDEF (%u bytes @%u, reads=%lu)",
+                         (unsigned)n, (unsigned)offset, (unsigned long)s_st.ce_read_count);
+            }
         }
         return;
     }
@@ -916,21 +926,38 @@ static bool pn7160_start_ce(void)
     return true;
 }
 
+static void restore_passive_rf_hw(bsp_nfc_mode_t passive_mode)
+{
+    bsp_ioexp_set_pin(IOEXP_PIN_NFC_VEN, false);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    uint8_t val = (passive_mode == BSP_NFC_MODE_CARD2) ? (1U << IOEXP_PIN_RF_SW2) : 0x00;
+    bsp_ioexp_set_mask((1U << IOEXP_PIN_RF_SW1) | (1U << IOEXP_PIN_RF_SW2), val);
+}
+
 static void apply_passive_mode(bsp_nfc_mode_t mode)
 {
     /* Power down PN7160 FIRST before switching RF path! */
-    bsp_ioexp_set_pin(IOEXP_PIN_NFC_VEN, false);
+    esp_err_t e1 = bsp_ioexp_set_pin(IOEXP_PIN_NFC_VEN, false);
     vTaskDelay(pdMS_TO_TICKS(5));
 
     /* Standard PE42421 Table 4 polarity (both U11 & U10: CTRL=0 -> RF1, CTRL=1 -> RF2):
      *   CARD 1: SW1=0 (RF1=RF_SW_MID), SW2=0 (RF1=PAD_CUID1_A) -> OUT=0x00
      *   CARD 2: SW1=0 (RF1=RF_SW_MID), SW2=1 (RF2=PAD_CUID2_A) -> OUT=0x02 */
     uint8_t val = (mode == BSP_NFC_MODE_CARD2) ? (1U << IOEXP_PIN_RF_SW2) : 0x00;
-    bsp_ioexp_set_mask((1U << IOEXP_PIN_RF_SW1) | (1U << IOEXP_PIN_RF_SW2), val);
+    esp_err_t e2 = bsp_ioexp_set_mask((1U << IOEXP_PIN_RF_SW1) | (1U << IOEXP_PIN_RF_SW2), val);
+    if (e1 != ESP_OK || e2 != ESP_OK) {
+        ESP_LOGW(TAG, "Passive NFC switch I2C failed (e1=%s e2=%s)",
+                 esp_err_to_name(e1), esp_err_to_name(e2));
+        nfc_set_msg(BSP_NFC_STATE_NO_CHIP, "PI4IOE5V6408 I2C write failed");
+        return;
+    }
 
     portENTER_CRITICAL(&s_nfc_lock);
     s_st.mode = mode;
+    s_st.last_passive_mode = mode;
     s_st.card_present = false;
+    s_st.ce_active = false;
+    s_st.ce_ndef_read = false;
     portEXIT_CRITICAL(&s_nfc_lock);
 
     if (mode == BSP_NFC_MODE_CARD1) {
@@ -952,14 +979,25 @@ static void nfc_worker_task(void *arg)
 
     while (1) {
         if (s_mode_dirty) {
+            bsp_nfc_mode_t m;
+            uint32_t seq;
+            bsp_nfc_mode_t fallback_passive;
+            portENTER_CRITICAL(&s_nfc_lock);
             s_mode_dirty = false;
-            bsp_nfc_mode_t m = s_req_mode;
+            m = s_req_mode;
+            seq = s_st.req_seq;
+            fallback_passive = s_st.last_passive_mode;
+            portEXIT_CRITICAL(&s_nfc_lock);
+
             discovery_running = false;
             ce_running = false;
             reactivate_at_us = 0;
 
             if (!bsp_ioexp_is_ready()) {
                 nfc_set_msg(BSP_NFC_STATE_NO_CHIP, "PI4IOE5V6408 (0x44) not found");
+                portENTER_CRITICAL(&s_nfc_lock);
+                s_st.done_seq = seq;
+                portEXIT_CRITICAL(&s_nfc_lock);
                 continue;
             }
 
@@ -967,20 +1005,45 @@ static void nfc_worker_task(void *arg)
                 apply_passive_mode(m);
             } else if (m == BSP_NFC_MODE_CE) {
                 portENTER_CRITICAL(&s_nfc_lock);
-                s_st.mode = BSP_NFC_MODE_CE;
                 s_st.card_present = false;
                 s_st.ce_active = false;
+                s_st.ce_ndef_read = false;
                 portEXIT_CRITICAL(&s_nfc_lock);
                 nfc_set_msg(BSP_NFC_STATE_STARTING, "Waking PN7160 for CE...");
                 ce_running = pn7160_start_ce();
+                if (ce_running) {
+                    portENTER_CRITICAL(&s_nfc_lock);
+                    s_st.mode = BSP_NFC_MODE_CE;
+                    portEXIT_CRITICAL(&s_nfc_lock);
+                } else {
+                    /* Fail-safe: power down PN7160 and reconnect last passive CUID card,
+                     * while keeping NO_CHIP / NCI_ERROR state visible to UI! */
+                    restore_passive_rf_hw(fallback_passive);
+                    portENTER_CRITICAL(&s_nfc_lock);
+                    s_st.mode = fallback_passive;
+                    portEXIT_CRITICAL(&s_nfc_lock);
+                }
             } else {
                 portENTER_CRITICAL(&s_nfc_lock);
-                s_st.mode = BSP_NFC_MODE_ACTIVE;
                 s_st.card_present = false;
                 portEXIT_CRITICAL(&s_nfc_lock);
                 nfc_set_msg(BSP_NFC_STATE_STARTING, "Waking PN7160 (SW1=1, VEN=1)...");
                 discovery_running = pn7160_start_discovery();
+                if (discovery_running) {
+                    portENTER_CRITICAL(&s_nfc_lock);
+                    s_st.mode = BSP_NFC_MODE_ACTIVE;
+                    portEXIT_CRITICAL(&s_nfc_lock);
+                } else {
+                    restore_passive_rf_hw(fallback_passive);
+                    portENTER_CRITICAL(&s_nfc_lock);
+                    s_st.mode = fallback_passive;
+                    portEXIT_CRITICAL(&s_nfc_lock);
+                }
             }
+
+            portENTER_CRITICAL(&s_nfc_lock);
+            s_st.done_seq = seq;
+            portEXIT_CRITICAL(&s_nfc_lock);
             continue;
         }
 
@@ -1023,6 +1086,7 @@ static void nfc_worker_task(void *arg)
                     /* RF_INTF_ACTIVATED_NTF: a phone is reading the emulated card */
                     portENTER_CRITICAL(&s_nfc_lock);
                     s_st.ce_active = true;
+                    s_st.ce_ndef_read = false;
                     s_st.ce_tap_count++;
                     uint32_t taps = s_st.ce_tap_count;
                     portEXIT_CRITICAL(&s_nfc_lock);
@@ -1030,12 +1094,13 @@ static void nfc_worker_task(void *arg)
                     snprintf(msg, sizeof(msg), "Phone tapped! (#%lu)", (unsigned long)taps);
                     nfc_set_msg(BSP_NFC_STATE_CARD_FOUND, msg);
                     ESP_LOGI(TAG, "NFC CE: phone tapped (#%lu)", (unsigned long)taps);
-                    bsp_audio_play_chime_async();
-                    bsp_haptic_play_async(BSP_HAPTIC_CLICK);
+                    /* Subtle alignment tick only; completion chime+HAP_SUCCESS fires once NDEF is read */
+                    bsp_haptic_play_async(BSP_HAPTIC_TICK);
                 } else if (n >= 3 && ntf[0] == 0x61 && ntf[1] == 0x06) {
                     /* RF_DEACTIVATED_NTF: phone left, back to listening */
                     portENTER_CRITICAL(&s_nfc_lock);
                     s_st.ce_active = false;
+                    s_st.ce_ndef_read = false;
                     portEXIT_CRITICAL(&s_nfc_lock);
                     nfc_set_msg(BSP_NFC_STATE_SCANNING, "PN7160 CE Listen (NDEF ready)");
                     ESP_LOGI(TAG, "NFC CE: phone left, listening again");
@@ -1069,11 +1134,17 @@ esp_err_t bsp_nfc_init(void)
     gpio_config(&irq_cfg);
 
     /* Safe low-power boot default: passive CARD 1 (PN7160 OFF) */
+    portENTER_CRITICAL(&s_nfc_lock);
     s_req_mode = BSP_NFC_MODE_CARD1;
+    s_st.req_seq = 1;
+    s_st.done_seq = 0;
     s_mode_dirty = true;
+    portEXIT_CRITICAL(&s_nfc_lock);
 
-    BaseType_t ok = xTaskCreatePinnedToCore(nfc_worker_task, "nfc_task",
-                                            4096, NULL, 4, NULL, 0);
+    /* Permanent non-NVS worker: place 4KB stack in PSRAM (TCB stays in internal RAM) */
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(nfc_worker_task, "nfc_task",
+                                                    4096, NULL, 4, NULL, 0,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "Create nfc_task failed");
 
     s_inited = true;
@@ -1083,9 +1154,20 @@ esp_err_t bsp_nfc_init(void)
 esp_err_t bsp_nfc_set_mode(bsp_nfc_mode_t mode)
 {
     if (!s_inited) return ESP_ERR_INVALID_STATE;
+    portENTER_CRITICAL(&s_nfc_lock);
     s_req_mode = mode;
+    s_st.req_seq++;
     s_mode_dirty = true;
+    portEXIT_CRITICAL(&s_nfc_lock);
     return ESP_OK;
+}
+
+bsp_nfc_mode_t bsp_nfc_get_last_passive_mode(void)
+{
+    portENTER_CRITICAL(&s_nfc_lock);
+    bsp_nfc_mode_t m = s_st.last_passive_mode;
+    portEXIT_CRITICAL(&s_nfc_lock);
+    return m;
 }
 
 void bsp_nfc_get_status(bsp_nfc_status_t *out)

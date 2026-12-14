@@ -55,10 +55,17 @@ typedef struct {
     bool ce_active;
     uint32_t ce_tap_count;
     bool ce_ndef_read;
+    uint32_t ce_read_count;
+
+    /* Monotonic request/completion counters for race-free UI & BOOT confirmation */
+    uint32_t req_seq;
+    uint32_t done_seq;
+    bsp_nfc_mode_t last_passive_mode;
 } bsp_nfc_status_t;
 
 esp_err_t bsp_nfc_init(void);
 esp_err_t bsp_nfc_set_mode(bsp_nfc_mode_t mode);
+bsp_nfc_mode_t bsp_nfc_get_last_passive_mode(void);
 void bsp_nfc_get_status(bsp_nfc_status_t *out);
 
 #ifdef __cplusplus

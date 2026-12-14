@@ -79,41 +79,41 @@ LV_FONT_DECLARE(tactorb_num88);
 #define OVERSCROLL_MAX      0.65f
 #define OVERSCROLL_DAMP     0.28f
 
-/* B · 暖调 Material 3 Expressive Color Tokens (DCI-P3 AMOLED calibrated) */
-#define COL_FOCUS_CONT      0x3D2D1D
-#define COL_FOCUS_CONT_PR   0x523D28
-#define COL_FOCUS_TITLE     0xDFB788
-#define COL_FOCUS_NUM       0xFFE2BE
-#define COL_FOCUS_ADJ       0x998A78
-#define COL_FOCUS_FAR       0x55514B
-#define COL_FOCUS_BTN       0xE6B676
-#define COL_FOCUS_BTN_PR    0xC9985A
-#define COL_FOCUS_ON_BTN    0x2E1D0A
-#define COL_FOCUS_TRACK     0x382C20
-#define COL_FOCUS_STOP_BG   0x302B25
-#define COL_FOCUS_STOP_FG   0xE1D1BE
-#define COL_FOCUS_SUB       0x988C7D
-#define COL_FOCUS_DONE_SUB  0xCBAE8D
+/* TactOrb Ceramic OLED (Apple Precision Chassis x Google M3 Warm Macaron) Focus Tokens */
+#define COL_FOCUS_CONT      0x161618  /* Apple anodized dark ceramic */
+#define COL_FOCUS_CONT_PR   0x242428  /* Pressed ceramic */
+#define COL_FOCUS_TITLE     0xF7C488  /* Apricot Macaron (harmonizes Apple Amber x M3 Peach) */
+#define COL_FOCUS_NUM       0xFFFFFF  /* Pure OLED crisp white numerals */
+#define COL_FOCUS_ADJ       0x8E8E93  /* Apple secondaryLabel */
+#define COL_FOCUS_FAR       0x48484A  /* Apple tertiaryLabel */
+#define COL_FOCUS_BTN       0xF7C488  /* Apricot Macaron CTA */
+#define COL_FOCUS_BTN_PR    0xDFAC72  /* Pressed Apricot */
+#define COL_FOCUS_ON_BTN    0x2A1A06  /* Deep espresso ink on Apricot */
+#define COL_FOCUS_TRACK     0x2A2014  /* Subtle warm ceramic track on pure black */
+#define COL_FOCUS_STOP_BG   0x242428  /* Anodized stop button */
+#define COL_FOCUS_STOP_FG   0xFFFFFF  /* Crisp white stop glyph */
+#define COL_FOCUS_SUB       0x8E8E93  /* Apple secondaryLabel */
+#define COL_FOCUS_DONE_SUB  0xAEAEB2  /* Apple systemGray2 */
 
-#define COL_REST_CONT       0x1B2B36
-#define COL_REST_CONT_PR    0x263C4B
-#define COL_REST_TITLE      0x9EC2D9
-#define COL_REST_NUM        0xD0E7F7
-#define COL_REST_ADJ        0x7D97A6
-#define COL_REST_FAR        0x404F57
-#define COL_REST_BTN        0x9AC7E3
-#define COL_REST_BTN_PR     0x7AACC9
-#define COL_REST_ON_BTN     0x122836
-#define COL_REST_TRACK      0x23313C
-#define COL_REST_STOP_BG    0x26343E
-#define COL_REST_ARROW      0x8FAABB
+#define COL_REST_CONT       0x161618  /* Matching dark ceramic surface */
+#define COL_REST_CONT_PR    0x242428  /* Matching pressed surface */
+#define COL_REST_TITLE      0xCFE4B4  /* Pistachio Sage Macaron */
+#define COL_REST_NUM        0xFFFFFF  /* Pure OLED crisp white numerals */
+#define COL_REST_ADJ        0x8E8E93  /* Apple secondaryLabel */
+#define COL_REST_FAR        0x48484A  /* Apple tertiaryLabel */
+#define COL_REST_BTN        0xCFE4B4  /* Pistachio Sage Macaron CTA */
+#define COL_REST_BTN_PR     0xB6CC9B  /* Pressed Sage */
+#define COL_REST_ON_BTN     0x1E2E14  /* Deep moss ink on Sage */
+#define COL_REST_TRACK      0x1A2416  /* Subtle sage ceramic track */
+#define COL_REST_STOP_BG    0x242428  /* Anodized dark gray stop button */
+#define COL_REST_ARROW      0xCFE4B4  /* Pistachio chevron accent */
 
-#define COL_PAUSE_RING      0x302E29
-#define COL_PAUSE_TITLE     0xB7AC9C
-#define COL_PAUSE_NUM       0xC7C3BC
-#define COL_PAUSE_BTN_BG    0x302B25
-#define COL_PAUSE_BTN_PR    0x423B33
-#define COL_PAUSE_BTN_FG    0xD5C3AC
+#define COL_PAUSE_RING      0x28282C  /* Muted paused ring track */
+#define COL_PAUSE_TITLE     0x98989D  /* Apple secondaryLabel */
+#define COL_PAUSE_NUM       0xD1D1D6  /* Dimmed white paused digits */
+#define COL_PAUSE_BTN_BG    0x2E1514  /* Restrained destructive coral-tint pill */
+#define COL_PAUSE_BTN_PR    0x451F1D  /* Pressed destructive pill */
+#define COL_PAUSE_BTN_FG    0xFF6961  /* Refined coral destructive label */
 
 typedef enum {
     FVIEW_HOME = 0,
@@ -1046,6 +1046,28 @@ bool app_ui_focus_is_running(void)
     return s_running;
 }
 
+void app_ui_focus_start_minutes(int minutes)
+{
+    minutes = clampi(minutes, s_wheels[0].lo, s_wheels[0].hi);
+    s_wheels[0].val = minutes;
+    s_wheels[0].pos = (float)minutes;
+    s_wheels[0].ticked_val = minutes;
+    s_round = 1;
+    start_phase(false);
+}
+
+void app_ui_focus_stop(void)
+{
+    s_running = false;
+    s_done = false;
+    s_resting = false;
+    s_view = FVIEW_HOME;
+    s_remain = s_wheels[0].val * 60;
+    s_total = s_remain;
+    s_paused_left_us = (int64_t)s_remain * 1000000LL;
+    if (s_root) build_view();
+}
+
 void app_ui_focus_toggle_from_flip(void)
 {
     if (s_view != FVIEW_RUNNING) {
@@ -1111,4 +1133,14 @@ void app_ui_focus_tick(void)
             lv_arc_set_value(s_arc, arc_v);
         }
     }
+}
+
+bool app_ui_focus_get_live(int *out_remain_sec, bool *out_resting, bool *out_paused)
+{
+    bool active = s_running || (s_view == FVIEW_RUNNING && !s_done && s_remain > 0);
+    if (!active) return false;
+    if (out_remain_sec) *out_remain_sec = s_remain;
+    if (out_resting) *out_resting = s_resting;
+    if (out_paused) *out_paused = !s_running;
+    return true;
 }

@@ -1675,6 +1675,7 @@ static void tick_cb(lv_timer_t *t)
         router_home();
         return;
     }
+    app_ui_focus_tick();
     drain_ai_actions();
     if (s_wallet_requested) {
         s_wallet_requested = false;

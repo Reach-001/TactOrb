@@ -103,6 +103,7 @@ void app_ui_focus_toggle_from_flip(void);
 /** Programmatically control Pomodoro focus timer (used by AI MCP). */
 void app_ui_focus_start_minutes(int minutes);
 void app_ui_focus_start_rest(int minutes);
+void app_ui_focus_tick(void);
 void app_ui_focus_pause(void);
 void app_ui_focus_resume(void);
 void app_ui_focus_stop(void);

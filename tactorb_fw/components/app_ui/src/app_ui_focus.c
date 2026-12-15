@@ -739,6 +739,19 @@ static void on_stop_clicked(lv_event_t *e)
     build_view();
 }
 
+static bool pause_before_deadline(void)
+{
+    int64_t left = s_deadline_us - esp_timer_get_time();
+    if (left <= 0) {
+        app_ui_focus_tick();
+        return false;
+    }
+    s_paused_left_us = left;
+    s_remain = (int)((left + 999999LL) / 1000000LL);
+    s_running = false;
+    return true;
+}
+
 static void on_pause_resume_clicked(lv_event_t *e)
 {
     (void)e;
@@ -747,10 +760,7 @@ static void on_pause_resume_clicked(lv_event_t *e)
         return;
     }
     if (s_running) {
-        int64_t left = s_deadline_us - esp_timer_get_time();
-        s_paused_left_us = left > 0 ? left : 0;
-        s_remain = (int)((s_paused_left_us + 999999LL) / 1000000LL);
-        s_running = false;
+        if (!pause_before_deadline()) return;
     } else {
         s_deadline_us = esp_timer_get_time() + s_paused_left_us;
         s_running = true;
@@ -1310,10 +1320,7 @@ void app_ui_focus_start_rest(int minutes)
 void app_ui_focus_pause(void)
 {
     if (!s_running || s_view != FVIEW_RUNNING) return;
-    int64_t left = s_deadline_us - esp_timer_get_time();
-    s_paused_left_us = left > 0 ? left : 0;
-    s_remain = (int)((s_paused_left_us + 999999LL) / 1000000LL);
-    s_running = false;
+    if (!pause_before_deadline()) return;
     bsp_haptic_play_async(HAP_SELECTION);
     if (s_root) build_view();
 }
@@ -1325,9 +1332,6 @@ void app_ui_focus_resume(void)
         s_running = true;
         bsp_haptic_play_async(HAP_CONFIRM);
         if (s_root) build_view();
-    } else if (s_view != FVIEW_RUNNING || s_done) {
-        s_round = 1;
-        start_phase(false);
     }
 }
 
@@ -1364,10 +1368,7 @@ void app_ui_focus_toggle_from_flip(void)
         return;
     }
     if (s_running) {
-        int64_t left = s_deadline_us - esp_timer_get_time();
-        s_paused_left_us = left > 0 ? left : 0;
-        s_remain = (int)((s_paused_left_us + 999999LL) / 1000000LL);
-        s_running = false;
+        if (!pause_before_deadline()) return;
     } else {
         s_deadline_us = esp_timer_get_time() + s_paused_left_us;
         s_running = true;

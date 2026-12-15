@@ -34,7 +34,6 @@
 
 static const char *TAG = "app_ui_pages";
 void app_ui_focus_build(lv_obj_t *parent);
-void app_ui_focus_tick(void);
 void app_ui_focus_cleanup(void);
 bool app_ui_focus_is_running(void);
 bool app_ui_focus_get_live(int *out_remain_sec, bool *out_resting, bool *out_paused);
@@ -4755,8 +4754,6 @@ void app_ui_pages_build(app_ui_page_t page, lv_obj_t *parent, const char *param)
 
 void app_ui_pages_tick(app_ui_page_t page)
 {
-    /* The router ticks HOME once, then the foreground page if present. */
-    if (page == APP_UI_PAGE_HOME) app_ui_focus_tick();
     if (page == APP_UI_PAGE_STUB) {
         uint32_t now = lv_tick_get();
         /* Companion pet purring & natural eye blink */

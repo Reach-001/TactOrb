@@ -617,15 +617,18 @@ static esp_mcp_value_t mcp_focus_control(const esp_mcp_property_list_t *props)
     if (!act || !act[0]) {
         return esp_mcp_value_create_string("请指定番茄钟操作：暂停、继续、休息或停止。");
     }
-    if (str_contains_ci(act, "pause") || str_contains_ci(act, "暂停")) {
-        if (s_hooks.on_focus_pause) s_hooks.on_focus_pause(true);
-        ESP_LOGI(TAG, "MCP focus.control -> pause");
-        return esp_mcp_value_create_string("已暂停番茄钟倒计时。请用简短自然中文回复。");
-    }
-    if (str_contains_ci(act, "resume") || str_contains_ci(act, "continue") || str_contains_ci(act, "继续")) {
-        if (s_hooks.on_focus_pause) s_hooks.on_focus_pause(false);
-        ESP_LOGI(TAG, "MCP focus.control -> resume");
-        return esp_mcp_value_create_string("已继续番茄钟倒计时。请用简短自然中文回复。");
+    bool pause = str_contains_ci(act, "pause") || str_contains_ci(act, "暂停");
+    if (pause || str_contains_ci(act, "resume") || str_contains_ci(act, "continue") || str_contains_ci(act, "继续")) {
+        bool paused = false;
+        if (!s_hooks.get_focus_state || !s_hooks.get_focus_state(NULL, NULL, &paused))
+            return esp_mcp_value_create_string("当前没有进行中的番茄钟。");
+        if (paused == pause)
+            return esp_mcp_value_create_string(paused ? "番茄钟已经暂停。" : "番茄钟已经在运行。");
+        if (!s_hooks.on_focus_pause) return esp_mcp_value_create_string("番茄钟暂不可用。");
+        s_hooks.on_focus_pause(pause);
+        ESP_LOGI(TAG, "MCP focus.control -> %s", pause ? "pause" : "resume");
+        return esp_mcp_value_create_string(pause ? "已暂停番茄钟倒计时。请用简短自然中文回复。"
+                                                 : "已继续番茄钟倒计时。请用简短自然中文回复。");
     }
     if (str_contains_ci(act, "rest") || str_contains_ci(act, "break") || str_contains_ci(act, "休息")) {
         if (mins < 1) mins = 5;

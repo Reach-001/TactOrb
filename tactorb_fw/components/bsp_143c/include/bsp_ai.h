@@ -36,6 +36,7 @@ typedef struct {
     uint8_t audio_level;       /* 0..100 live mic or TTS envelope */
     bool connected;
     bool session_active;
+    bool listening_timed_out;
     uint32_t text_seq;
     char subtitle[160];        /* Latest UTF-8 ASR/TTS line or status hint */
     char activation_code[16];  /* 6-digit bind code if server requires activation */

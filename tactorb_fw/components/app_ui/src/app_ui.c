@@ -1711,9 +1711,17 @@ static void tick_cb(lv_timer_t *t)
     /* Living device idle state machine */
     uint32_t now = lv_tick_get();
     ai_overlay_sync_pill();
-    if (s_ai_overlay_active && !app_ui_aura_is_demo()) {
-        bsp_ai_status_t ast = {0};
+    bool ai_demo = app_ui_aura_is_demo();
+    bsp_ai_status_t ast = {0};
+    if (!ai_demo && (s_ai_overlay_active || s_page == APP_UI_PAGE_AI)) {
         bsp_ai_get_status(&ast);
+    }
+    if (ast.listening_timed_out && !s_ai_enter_pending) {
+        ESP_LOGI(TAG, "AI listening timeout: 6s silence");
+        if (s_ai_overlay_active) ai_overlay_stop();
+        else app_ui_nav_back();
+        s_last_activity_ms = now;
+    } else if (s_ai_overlay_active && !ai_demo) {
         bool keep_awake = s_ai_enter_pending || bsp_ai_is_active() ||
                           ast.state == BSP_AI_STATE_ACTIVATING;
         if (keep_awake) {
@@ -1728,7 +1736,7 @@ static void tick_cb(lv_timer_t *t)
                 ai_overlay_stop();
             }
         }
-    } else if ((s_page == APP_UI_PAGE_AI && bsp_ai_is_active()) || app_ui_aura_is_demo()) {
+    } else if ((s_page == APP_UI_PAGE_AI && bsp_ai_is_active()) || ai_demo) {
         s_last_activity_ms = now;
     }
     if (app_ui_focus_is_alarming()) {

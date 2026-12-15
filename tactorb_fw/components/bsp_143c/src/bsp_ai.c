@@ -42,6 +42,7 @@ static const char *TAG = "bsp_ai";
 #define AI_LOW_BAT_BLOCK_MV     3550
 #define AI_UPLINK_RATE_HZ       16000
 #define AI_DOWNLINK_RATE_HZ     48000
+#define AI_SILENCE_US           6000000LL
 #define AI_FRAME_MS             60
 #define AI_UPLINK_SAMPLES       (AI_UPLINK_RATE_HZ * AI_FRAME_MS / 1000)   /* 960 */
 #define AI_DOWNLINK_MAX_SAMPLES (AI_DOWNLINK_RATE_HZ * 120 / 1000)         /* 5760 (up to 120ms) */
@@ -113,9 +114,18 @@ static bsp_ai_state_t get_state_locked(void)
     return st;
 }
 
+static int64_t s_last_voice_us;
+static uint32_t s_noise_floor;
+static uint8_t s_voice_frames;
+
 static void set_state_text(bsp_ai_state_t st, const char *subtitle, const char *err)
 {
     portENTER_CRITICAL(&s_st_lock);
+    if (st == BSP_AI_STATE_LISTENING) {
+        s_last_voice_us = esp_timer_get_time();
+        s_noise_floor = 48;
+        s_voice_frames = 0;
+    }
     s_st.state = st;
     s_st.connected = s_connected;
     s_st.session_active = s_want_session;
@@ -900,6 +910,32 @@ static void opus_codecs_close(void)
     }
 }
 
+/* Measure raw microphone frames, never the smoothed speaker/UI envelope. */
+static void track_voice_activity(const int16_t *pcm)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < AI_UPLINK_SAMPLES; ++i) {
+        int32_t v = pcm[i];
+        sum += (uint32_t)(v < 0 ? -v : v);
+    }
+    uint32_t level = sum / AI_UPLINK_SAMPLES;
+    portENTER_CRITICAL(&s_st_lock);
+    if (s_st.state == BSP_AI_STATE_LISTENING && s_uplink_en) {
+        /* Require two consecutive 60 ms frames to reject isolated clicks. */
+        uint32_t threshold = s_noise_floor * 2 + 32;
+        if (level >= threshold) {
+            if (s_voice_frames < 2) ++s_voice_frames;
+            if (s_voice_frames == 2) s_last_voice_us = esp_timer_get_time();
+        } else {
+            s_voice_frames = 0;
+        }
+        uint32_t divisor = level > s_noise_floor ? 64 : 8;
+        s_noise_floor = (s_noise_floor * (divisor - 1) + level + divisor / 2) / divisor;
+        if (s_noise_floor > 128) s_noise_floor = 128;
+    }
+    portEXIT_CRITICAL(&s_st_lock);
+}
+
 static void ai_uplink_task(void *arg)
 {
     (void)arg;
@@ -916,6 +952,7 @@ static void ai_uplink_task(void *arg)
             continue;
         }
         if (!s_uplink_en || !s_channel_open) continue;
+        track_voice_activity(s_ul_pcm);
         set_audio_level(lvl);
 
         esp_audio_enc_in_frame_t in = {
@@ -1547,6 +1584,9 @@ void bsp_ai_get_status(bsp_ai_status_t *out)
     if (!out) return;
     portENTER_CRITICAL(&s_st_lock);
     *out = s_st;
+    out->listening_timed_out = s_want_session && s_uplink_en &&
+        s_st.state == BSP_AI_STATE_LISTENING &&
+        esp_timer_get_time() - s_last_voice_us >= AI_SILENCE_US;
     portEXIT_CRITICAL(&s_st_lock);
 }
 

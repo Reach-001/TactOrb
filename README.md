@@ -23,7 +23,7 @@
 
 ### 2. 小智 AI 语音助手 · System Liquid Aura 液态光晕 & 设备 MCP
 
-集成 **小智 AI**（WebSocket / OTA + 48kHz 零爆音双麦语音会话）与自研 **System Liquid Aura** 系统级液态光晕引擎——唤醒 AI **无需切换离开当前页面**，光晕以 60FPS 直接叠加并折射在实时表盘之上：
+集成 **小智 AI**（WebSocket / OTA + 48kHz 零爆音双麦语音会话、TactOrb 桌面伴侣人格与防代码朗读加固、聆听 6 秒连续静默自动退出）与自研 **System Liquid Aura** 系统级液态光晕引擎——唤醒 AI **无需切换离开当前页面**，光晕以 60FPS 直接叠加并折射在实时表盘之上：
 
 ![小智 AI System Liquid Aura 液态光晕四态：唤醒波纹、正在聆听、思考中、回答中](docs/ui/ai_aura.png)
 
@@ -50,14 +50,14 @@
 
 - **NFC 竖向层叠卡包（左上）**：右滑表盘即达，收纳 `门禁卡 1`、`门禁卡 2`（双无源 CUID，断电可用）与 `碰一碰分享`（PN7160 Type 4 Tag NDEF 卡模拟）。上下滑动直接生效无需二次确认，退出或离开分享卡时自动关闭 PN7160 并恢复上次使用的无源门禁卡。
 - **Material 3 Expressive 番茄钟（中上 / 右上）**：左滑表盘即达，4×4 超采样贴边异形拱门按钮 + 48kHz 拟真棘轮滚轮调时；支持 **将设备屏幕朝下扣放翻转机身** 自动启停计时，并在返回表盘后保留专注进度胶囊。
-- **磁吸桌面底座模式（左下 / 中下）**：吸附充电（`P7 CHRG#` 拉低）自动唤醒并伴随 LRA 吸合震感，轻点屏幕可在 **StandBy 大字桌面时钟** 与 **温暖伴侣发光眼** 之间切换，底部常驻「小智」语音快捷胶囊。
+- **磁吸桌面底座模式（左下 / 中下）**：吸附充电（`P7 CHRG#` 拉低）自动唤醒并伴随 LRA 吸合震感，轻点屏幕可在 **StandBy 大字桌面时钟** 与 **温暖伴侣发光眼** 之间切换，底部常驻「小智」语音快捷胶囊；拔电离座后自动返回主表盘。
 - **二维码 SoftAP 配网门户（右下）**：内置 `qrcodegen` 实时生成高对比度扫码卡片（支持一键切换热点码 `TactOrb-Setup` 与配网页码 `192.168.4.1`）；支持记忆最多 **8 组 Wi-Fi** 自动漫游，并可在手机配网页直接修改小智 AI 服务器地址。
 
 ---
 
 ### 4. 触觉解压玩具（9Ω LRA + 48kHz 拟真声效耦合）
 
-上滑表盘打开 4 球径向应用中心，一键直达解压玩具，充分释放 iPhone 16 Pro 9Ω 线性马达与扬声器的声震同步手感：
+上滑表盘打开 **Material 3 Expressive 四象限贴边圆角扇形应用中心**（4×4 超采样抗锯齿扇形遮罩 + 向心按压反馈，直达棘轮 / 木鱼 / 骰子 / 设置），充分释放 iPhone 16 Pro 9Ω 线性马达与扬声器的声震同步手感：
 
 ![触觉解压玩具四屏预览：360度惯性棘轮、电子木鱼、3D物理骰子、电子宠物](docs/ui/toys.png)
 
@@ -72,10 +72,10 @@
 
 | 触发方式 | 所在上下文 | 对应动作 |
 | :--- | :--- | :--- |
-| **下滑 / 上滑 / 右滑 / 左滑** | 主表盘 | 控制中心 / 4 球应用中心 / NFC 卡包 / 番茄钟专注 |
+| **下滑 / 上滑 / 右滑 / 左滑** | 主表盘 | 控制中心 / MD3E 四象限应用中心 / NFC 卡包 / 番茄钟专注 |
 | **长按表盘** | 主表盘 | 进入表盘编辑预览（左右滑切换，轻点放大应用） |
-| **BOOT 单击** | 亮屏表盘 / 光晕中 / 子页面 / AOD | 唤起小智液态光晕 / 收敛退出光晕 / 返回主页 / 亮屏 |
-| **BOOT 双击** | 全局（含熄屏盲操） | 切换 `门禁卡 1 ↔ 门禁卡 2`（卡 1 单震 / 卡 2 双震）并打开卡包 |
+| **BOOT 单击** | 亮屏表盘 / 光晕中 / 子页面 / AOD | 唤起小智液态光晕 / 即时收敛退出光晕 / 返回主页 / 即时亮屏（AOD 与光晕态零延迟响应） |
+| **BOOT 双击** | 全局（260ms 窗口） | 切换 `门禁卡 1 ↔ 门禁卡 2`（卡 1 单震 / 卡 2 双震）并打开卡包 |
 | **BOOT 长按 2.5s** | 全局任意页面 | 硬件级安全重启 |
 | **IMU 背面双击机身** | 任意页面（非配网/防误触保护） | 原地从屏幕中心触发 System Liquid Aura 唤醒或打断小智 AI |
 | **抬腕 / 翻转扣放 / 摇晃** | AOD / 专注模式 / 骰子页 | 自动亮屏 / 启停番茄钟 / 摇晃掷出 3D 物理骰子 |
@@ -85,10 +85,10 @@
 
 ## 工程与系统架构亮点
 
-- **60FPS 零撕裂渲染与液态光晕合成**：`CO5300` 80MHz 原生 QSPI DMA 驱动，光晕引擎采用 60×60 距离场网格 + Internal SRAM 零 PSRAM 查表 DDA 屏幕混合 + 乒乓分带直通流式刷新（[app_ui_aura.c](tactorb_fw/components/app_ui/src/app_ui_aura.c)、[bsp_display.c](tactorb_fw/components/bsp_143c/src/bsp_display.c)），避免 LVGL 全屏重绘掉帧。
-- **48kHz 原生零爆音语音会话**：全系统锁定 48kHz I2S 时钟，小智语音上行在软件端做 3:1 抗混叠抽取至 16kHz、下行直接推送 48kHz Opus 解码流（[bsp_audio.c](tactorb_fw/components/bsp_143c/src/bsp_audio.c)），切入/退出语音零 Pop 爆音。
+- **60FPS 零撕裂渲染与液态光晕合成**：`CO5300` 80MHz 原生 QSPI 双槽 DMA 驱动 + `GPIO8` TE 垂直同步，光晕引擎采用 60×60 距离场网格 + Internal SRAM 零 PSRAM 查表 DDA 屏幕混合 + 乒乓分带直通流式刷新（[app_ui_aura.c](tactorb_fw/components/app_ui/src/app_ui_aura.c)、[bsp_display.c](tactorb_fw/components/bsp_143c/src/bsp_display.c)），避免 LVGL 全屏重绘掉帧。
+- **48kHz 原生零爆音语音会话**：全系统锁定 48kHz I2S 时钟与 TX/RX 互斥保护，小智语音上行在软件端做 3:1 抗混叠抽取至 16kHz、下行采用 `END_OF_TTS` 哨兵精准排空 48kHz Opus 解码流（[bsp_audio.c](tactorb_fw/components/bsp_143c/src/bsp_audio.c)、[bsp_ai.c](tactorb_fw/components/bsp_143c/src/bsp_ai.c)），切入/退出与打断零 Pop 爆音。
 - **Apple Taptic 风格触觉调校与安全保护**：AW86927 上电自动 BEMF $F_0$ 谐振校准、24kHz SRAM 波形预载与 3 档力度预设、Safe VBAT Bypass 低压降级、RL/SYSINT 故障自检与自动恢复（详见 [HAPTIC_LATENCY.md](docs/HAPTIC_LATENCY.md)）。
-- **低电与供电稳定性护栏**：开机低电预充保护页与深度睡眠防重启死循环、欢迎音与震动结束后错峰启动 Wi-Fi RF 射频、以及 NVS 同值跳过写入机制防止 SPI Flash Cache 关闭引发动画卡顿。
+- **低电与供电稳定性护栏**：开机低电预充保护页与深度睡眠（含 CO5300 `DISPOFF/SLPIN` 硬件关屏与 BOOT RTC 上拉防误醒）、有效 ADC 样本抗射频干扰电压采样、欢迎音与震动结束后异步错峰启动 Wi-Fi RF 射频、以及 NVS 同值跳过写入机制防止 SPI Flash Cache 关闭引发动画卡顿。
 
 ---
 

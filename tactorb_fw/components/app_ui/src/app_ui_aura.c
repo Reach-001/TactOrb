@@ -15,6 +15,7 @@
  *    driven by a single delicate 2D circular mist-wave suffusion across the dial.
  */
 
+#include "app_ui.h"
 #include "app_ui_aura.h"
 #include "app_ui_theme.h"
 #include "bsp_ai.h"
@@ -320,11 +321,17 @@ void app_ui_aura_set_pill(const char *status_txt, const char *subtitle_txt,
     if (!s_pill_box) {
         newly_created = true;
         changed = true;
-        /* Minimalist bare floating caption on lv_scr_act() so snapshot captures it seamlessly */
+        /* Minimalist bare floating caption on lv_scr_act() so snapshot captures it seamlessly.
+         * Match theme bg so underlying watch-face battery digits never bleed behind the caption. */
+        const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
         s_pill_box = lv_obj_create(lv_scr_act());
         lv_obj_remove_style_all(s_pill_box);
-        lv_obj_set_size(s_pill_box, 260, 54);
-        lv_obj_align(s_pill_box, LV_ALIGN_TOP_MID, 0, 314);
+        lv_obj_set_size(s_pill_box, 260, 58);
+        lv_obj_align(s_pill_box, LV_ALIGN_TOP_MID, 0, 312);
+        lv_obj_set_style_bg_color(s_pill_box, th->bg, 0);
+        lv_obj_set_style_bg_opa(s_pill_box, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_pill_box, 14, 0);
+        lv_obj_set_style_pad_ver(s_pill_box, 2, 0);
         lv_obj_clear_flag(s_pill_box, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(s_pill_box, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(s_pill_box, on_pill_clicked, LV_EVENT_CLICKED, NULL);

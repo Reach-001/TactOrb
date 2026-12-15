@@ -29,6 +29,17 @@ void bsp_display_unlock(void);
 void bsp_display_get_stats(bsp_display_stats_t *stats);
 lv_disp_t *bsp_display_get_lv_disp(void);
 
+/** Optional zero-copy post-render band compositor invoked on Core 1 right before
+ * QSPI DMA flush (used by System Liquid Aura to Screen-blend over any live UI). */
+typedef void (*bsp_display_post_blend_cb_t)(const lv_area_t *area, lv_color_t *color_map);
+void bsp_display_set_post_blend_cb(bsp_display_post_blend_cb_t cb);
+
+/** Ultra-fast direct ping-pong QSPI DMA frame streamer (bypasses LVGL widget
+ * re-rasterization on Core 1 for locked 60FPS full-circle 2D Liquid Aura!).
+ * Must be called from Core 1 LVGL task (holding bsp_display_lock). */
+typedef void (*bsp_display_band_fill_cb_t)(int y1, int y2, int x1, int x2, lv_color_t *dst);
+void bsp_display_stream_frame(bsp_display_band_fill_cb_t fill_cb, bool full_circle, int margin_px);
+
 #ifdef __cplusplus
 }
 #endif

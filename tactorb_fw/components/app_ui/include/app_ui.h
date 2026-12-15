@@ -80,6 +80,10 @@ void app_ui_notify_brightness(uint8_t pct);
 /** Notify app_ui of user activity on custom full-screen pages (resets idle timer). */
 void app_ui_notify_activity(void);
 
+/** Called by AI page once its wake-iris backdrop finishes covering the screen,
+ * allowing the router to make the AI canvas opaque and hide HOME for 60FPS. */
+void app_ui_ai_backdrop_settled(void);
+
 /** Interactive horizontal page drag & release helpers for pages owning their hit layer. */
 void app_ui_drag_page_x(int16_t dx);
 void app_ui_finish_drag_page_x(int8_t dir, bool commit);
@@ -92,6 +96,15 @@ void app_ui_request_home(void);
 /** Request WALLET overlay refresh/open (from BOOT double-click in main.c).
  * Safe to call from ANY task. */
 void app_ui_request_wallet(void);
+
+/** Trigger System Liquid Aura + XiaoZhi AI voice overlay on top of the live UI
+ * without leaving the current page (from_boot=true uses 200 deg BOOT rim origin;
+ * false uses screen center shockwave). */
+void app_ui_start_ai_overlay(bool from_boot);
+
+/** Return to HOME watch face and run standalone offline System Liquid Aura demo
+ * (WAKE -> LISTENING -> THINKING -> SPEAKING -> DISMISS, zero Wi-Fi/AI needed). */
+void app_ui_start_aura_demo(void);
 
 #ifdef __cplusplus
 }

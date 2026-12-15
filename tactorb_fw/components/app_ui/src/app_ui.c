@@ -20,6 +20,7 @@
  */
 
 #include "app_ui.h"
+#include "app_ui_aura.h"
 #include "app_ui_theme.h"
 #include "app_ui_pages.h"
 
@@ -32,6 +33,7 @@
 #include "bsp_ioexp.h"
 #include "bsp_nfc.h"
 #include "bsp_power.h"
+#include "bsp_touch.h"
 #include "bsp_wifi_time.h"
 #include "hw_diag_ui.h"
 
@@ -116,10 +118,18 @@ static uint32_t s_flip_cooldown_ms = 0;
 static bool s_mag_docked = false;
 static uint8_t s_mag_on_ticks = 0;
 static uint8_t s_mag_off_ticks = 0;
+static bool s_double_tap_inited = false;
+static uint32_t s_last_double_tap_seq = 0;
+static uint32_t s_last_touch_samples = 0;
+static uint32_t s_last_touch_ms = 0;
+static bool s_ai_overlay_active = false;
+static bool s_ai_enter_pending = false;
+static uint32_t s_ai_overlay_t0_ms = 0;
 
 static void gesture_cb(lv_event_t *e);
 static void build_home_container(void);
 static void router_build_subpage(app_ui_page_t page, const char *param, lv_dir_t from);
+static void router_go(app_ui_page_t page, const char *param, lv_dir_t from, bool push);
 static void close_overlay_anim(void);
 
 /* ---- animation wrappers (strict -Werror=cast-function-type safe) ---- */
@@ -424,6 +434,11 @@ static void page_animate_in(lv_obj_t *cont, lv_dir_t from)
         s_animating = false;
         return;
     }
+    if (s_page == APP_UI_PAGE_AI) {
+        /* AI owns its own Siri-style origin halo + iris wipe choreography on top of live HOME */
+        s_animating = false;
+        return;
+    }
     s_animating = true;
     int32_t sx = 0, sy = 0;
     if (from == LV_DIR_TOP) sy = -466;
@@ -442,9 +457,110 @@ static void page_animate_in(lv_obj_t *cont, lv_dir_t from)
     }
 }
 
+static void ai_overlay_stop(void)
+{
+    s_ai_enter_pending = false;
+    if (s_ai_overlay_active) {
+        s_ai_overlay_active = false;
+        bsp_ai_leave();
+    }
+    if (app_ui_aura_is_active()) {
+        app_ui_aura_dismiss();
+    }
+}
+
+static void ai_overlay_pill_tap(void)
+{
+    s_last_activity_ms = lv_tick_get();
+    if (!s_ai_overlay_active) {
+        app_ui_aura_dismiss();
+        return;
+    }
+    bsp_ai_status_t st = {0};
+    bsp_ai_get_status(&st);
+    if (st.state == BSP_AI_STATE_ERROR) {
+        ai_overlay_stop();
+    } else {
+        bsp_haptic_play_async(HAP_SELECTION);
+        app_ui_aura_pulse_ripple();
+        bsp_ai_toggle_listen();
+    }
+}
+
+void app_ui_start_ai_overlay(bool from_boot)
+{
+    wake_from_ambient(false);
+    expand_anim_clear();
+    if (s_page == APP_UI_PAGE_DIAG) return;
+
+    s_ai_overlay_active = true;
+    s_ai_enter_pending = true; /* Defer network/Opus/NVS startup until 500ms wake sweep completes */
+    s_ai_overlay_t0_ms = lv_tick_get();
+    if (from_boot) {
+        app_ui_aura_trigger_boot(false);
+    } else {
+        app_ui_aura_trigger_center(false);
+    }
+}
+
+void app_ui_start_aura_demo(void)
+{
+    s_ai_enter_pending = false;
+    if (s_ai_overlay_active) {
+        s_ai_overlay_active = false;
+        bsp_ai_leave();
+    }
+    wake_from_ambient(false);
+    expand_anim_clear();
+    if (s_page != APP_UI_PAGE_HOME) {
+        router_go(APP_UI_PAGE_HOME, NULL, LV_DIR_NONE, false);
+    }
+    app_ui_aura_trigger_demo();
+}
+
+static void ai_overlay_sync_pill(void)
+{
+    if (!s_ai_overlay_active || app_ui_aura_is_demo() ||
+        app_ui_aura_get_state() == AURA_DISMISS) {
+        return;
+    }
+    uint32_t now = lv_tick_get();
+    /* Keep the 500ms Phase 1-3 2D wavefront sweep 100% unobstructed & zero-contention! */
+    if ((uint32_t)(now - s_ai_overlay_t0_ms) < 540U) {
+        return;
+    }
+    if (s_ai_enter_pending) {
+        s_ai_enter_pending = false;
+        bsp_ai_enter();
+    }
+
+    bsp_ai_status_t st = {0};
+    bsp_ai_get_status(&st);
+    const char *title = "小智助手";
+    const char *sub = st.subtitle[0] ? st.subtitle : "";
+    switch (st.state) {
+    case BSP_AI_STATE_CONNECTING: title = "正在连接"; break;
+    case BSP_AI_STATE_ACTIVATING:
+        title = "设备绑定码";
+        if (st.activation_code[0]) sub = st.activation_code;
+        break;
+    case BSP_AI_STATE_LISTENING:  title = "正在聆听"; break;
+    case BSP_AI_STATE_THINKING:   title = "思考中…"; break;
+    case BSP_AI_STATE_SPEAKING:   title = "回答中"; break;
+    case BSP_AI_STATE_READY:      title = "小智待命"; break;
+    case BSP_AI_STATE_ERROR:
+        title = "正在聆听";
+        sub = "离线光晕预览";
+        break;
+    default: break;
+    }
+    app_ui_aura_set_pill(title, sub, ai_overlay_pill_tap);
+}
+
 static void router_build_subpage(app_ui_page_t page, const char *param, lv_dir_t from)
 {
     if (page == APP_UI_PAGE_DIAG) {
+        ai_overlay_stop();
         if (s_home_cont) {
             app_ui_pages_cleanup();
             lv_anim_del(s_home_cont, NULL);
@@ -465,8 +581,9 @@ static void router_build_subpage(app_ui_page_t page, const char *param, lv_dir_t
         return;
     }
 
-    /* Only AI keeps the dimmed watchface behind its bottom sheet; Wallet uses a
-     * pure AMOLED black canvas (like Apple Watch Wallet) for clean contrast & 60FPS! */
+    /* AI starts transparent so its Siri-style rim halo blooms over the live watch face
+     * for ~230ms before the circular black iris covers the screen and calls
+     * app_ui_ai_backdrop_settled() to switch to opaque 60FPS pure-black canvas! */
     bool is_overlay = (page == APP_UI_PAGE_AI);
     lv_obj_t *cont = lv_obj_create(s_scr);
     lv_obj_set_size(cont, 466, 466);
@@ -480,16 +597,6 @@ static void router_build_subpage(app_ui_page_t page, const char *param, lv_dir_t
     lv_obj_add_event_cb(cont, gesture_cb, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(cont, gesture_cb, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(cont, gesture_cb, LV_EVENT_PRESS_LOST, NULL);
-
-    if (is_overlay) {
-        lv_obj_t *shade = lv_obj_create(cont);
-        lv_obj_set_size(shade, 466, 466);
-        lv_obj_set_pos(shade, 0, 0);
-        lv_obj_set_style_bg_color(shade, lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(shade, LV_OPA_40, 0);
-        lv_obj_set_style_border_width(shade, 0, 0);
-        lv_obj_clear_flag(shade, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    }
 
     s_page_cont = cont;
     s_page = page;
@@ -521,7 +628,7 @@ static void router_go(app_ui_page_t page, const char *param, lv_dir_t from, bool
         s_nav_stack[s_nav_depth++] = page;
     }
 
-    if (page == APP_UI_PAGE_AI) from = LV_DIR_BOTTOM;
+    if (page == APP_UI_PAGE_AI) from = LV_DIR_NONE;     /* Siri rim halo + iris bloom */
     else if (page == APP_UI_PAGE_WALLET) from = LV_DIR_NONE; /* cards do staggered spring rise */
 
     subpage_leave();
@@ -622,6 +729,13 @@ void app_ui_notify_activity(void)
     s_last_activity_ms = lv_tick_get();
 }
 
+void app_ui_ai_backdrop_settled(void)
+{
+    if (s_page != APP_UI_PAGE_AI || !s_page_cont) return;
+    lv_obj_set_style_bg_opa(s_page_cont, LV_OPA_COVER, 0);
+    home_set_visible(false);
+}
+
 void app_ui_drag_page_x(int16_t dx)
 {
     if (!s_page_cont || s_nav_animating) return;
@@ -658,8 +772,16 @@ static void settle_vertical_close(int8_t dir_y)
 void app_ui_nav_go(app_ui_page_t page, const char *param)
 {
     expand_anim_clear();
+    if (page == APP_UI_PAGE_AI) {
+        /* Unified System Liquid Aura overlay: keep live HOME/DOCK visible instead of replacing screen */
+        if (s_page == APP_UI_PAGE_LAUNCHER) {
+            router_go(APP_UI_PAGE_HOME, NULL, LV_DIR_NONE, false);
+        }
+        app_ui_start_ai_overlay(false);
+        return;
+    }
     lv_dir_t from = (page == APP_UI_PAGE_EDIT || page == APP_UI_PAGE_WALLET ||
-                     page == APP_UI_PAGE_AI || page == APP_UI_PAGE_DOCK ||
+                     page == APP_UI_PAGE_DOCK ||
                      page == APP_UI_PAGE_HOME) ? LV_DIR_NONE : LV_DIR_RIGHT;
     router_go(page, param, from, true);
 }
@@ -739,9 +861,31 @@ void app_ui_nav_back_expand(void)
 
 static void router_home(void)
 {
+    bool was_ambient = s_ambient;
     wake_from_ambient(false);
     expand_anim_clear();
-    if (s_page == APP_UI_PAGE_HOME && s_nav_depth <= 1) return;
+
+    /* If System Liquid Aura (AI overlay or offline demo) is active, BOOT 1x cleanly
+     * dismisses it with Phase 5 edge contraction without touching the live page! */
+    if (app_ui_aura_is_active() || s_ai_overlay_active) {
+        ai_overlay_stop();
+        ESP_LOGI(TAG, "BOOT single-click -> dismiss System Liquid Aura");
+        return;
+    }
+
+    if (s_page == APP_UI_PAGE_HOME && s_nav_depth <= 1) {
+        if (!was_ambient) {
+            /* Awake HOME + BOOT 1x -> System Liquid Aura 2D wavefront from 200 deg (6:40)
+             * directly over the live watch face (zero page switch!) */
+            bsp_wifi_time_status_t wt = {0};
+            bsp_wifi_time_get_status(&wt);
+            if (wt.state != BSP_WIFI_STATE_PORTAL) {
+                app_ui_start_ai_overlay(true);
+                ESP_LOGI(TAG, "BOOT single-click on awake HOME -> System Liquid Aura (200 deg)");
+            }
+        }
+        return;
+    }
     s_animating = false;
     s_nav_animating = false;
     router_go(APP_UI_PAGE_HOME, NULL, LV_DIR_NONE, false);
@@ -760,6 +904,7 @@ static void gesture_cb(lv_event_t *e)
     lv_indev_get_point(indev, &p);
 
     if (code == LV_EVENT_PRESSED) {
+        s_last_touch_ms = lv_tick_get();
         if (s_ambient) {
             wake_from_ambient(true);
             return;
@@ -905,6 +1050,7 @@ static void gesture_cb(lv_event_t *e)
         }
         if (s_page == APP_UI_PAGE_AI &&
             s_page_cont && dy > 16 && ady * 10 > adx * 14) {
+            if (s_nav_depth <= 2) home_set_visible(true);
             int drop = dy > 260 ? 260 : dy;
             lv_obj_set_y(s_page_cont, (lv_coord_t)drop);
         }
@@ -1048,11 +1194,50 @@ static void poll_hardware_events(void)
     if (s_page == APP_UI_PAGE_DIAG) return;
     uint32_t now = lv_tick_get();
 
-    /* 1. IMU: raise-to-wake AOD, face-down flip Pomodoro, shake gestures */
+    /* Track global capacitive touch activity (including custom toy hit layers)
+     * so front-screen taps (e.g. woodfish, dice, buttons) never trip back double-tap. */
+    bsp_touch_state_t ts = {0};
+    if (bsp_touch_is_ready()) {
+        bsp_touch_get_state(&ts);
+        if (ts.pressed || ts.total_samples != s_last_touch_samples) {
+            s_last_touch_samples = ts.total_samples;
+            s_last_touch_ms = now;
+        }
+    }
+
+    /* 1. IMU: raise-to-wake AOD, back double-tap -> AI, face-down flip Pomodoro */
     if (bsp_imu_is_ready()) {
         bsp_imu_data_t imu = {0};
         bsp_imu_get_data(&imu);
         if (imu.ready && !imu.calibrating) {
+            /* Sync initial double-tap counter on first valid sample */
+            if (!s_double_tap_inited) {
+                s_last_double_tap_seq = imu.double_tap_seq;
+                s_double_tap_inited = true;
+            } else if (imu.double_tap_seq != s_last_double_tap_seq) {
+                s_last_double_tap_seq = imu.double_tap_seq;
+                bool recent_front_touch = ts.pressed || ((uint32_t)(now - s_last_touch_ms) < 420U);
+                if (!recent_front_touch && !imu.shaking && !imu.face_down && !s_nav_animating) {
+                    bsp_wifi_time_status_t wt = {0};
+                    bsp_wifi_time_get_status(&wt);
+                    if (wt.state != BSP_WIFI_STATE_PORTAL) {
+                        if (s_ai_overlay_active) {
+                            s_last_activity_ms = now;
+                            bsp_haptic_play_async(HAP_SELECTION);
+                            app_ui_aura_pulse_ripple();
+                            bsp_ai_toggle_listen();
+                            ESP_LOGI(TAG, "Back double-tap -> toggle AI listen / barge-in");
+                        } else if (app_ui_aura_is_demo()) {
+                            app_ui_aura_dismiss();
+                        } else {
+                            /* Stay right on the current live page — launch System Liquid Aura! */
+                            app_ui_start_ai_overlay(false);
+                            ESP_LOGI(TAG, "Back double-tap -> System Liquid Aura (center 2D wavefront)");
+                        }
+                    }
+                }
+            }
+
             /* Raise-to-wake from AMOLED AOD */
             if (s_ambient && imu.az > 0.65f &&
                 (fabsf(imu.gx) + fabsf(imu.gy)) > 42.0f) {
@@ -1208,11 +1393,12 @@ static void drain_ai_actions(void)
         bsp_ai_status_t st = {0};
         bsp_ai_get_status(&st);
         uint32_t now = lv_tick_get();
-        bool tts_busy = (s_page == APP_UI_PAGE_AI &&
+        bool tts_busy = ((s_page == APP_UI_PAGE_AI || s_ai_overlay_active) &&
                          (st.state == BSP_AI_STATE_SPEAKING || st.state == BSP_AI_STATE_THINKING));
         if (!tts_busy || (int32_t)(now - s_deferred_nav_deadline_ms) >= 0) {
             ui_ai_act_type_t nav = s_deferred_nav;
             s_deferred_nav = UI_AI_ACT_NONE;
+            ai_overlay_stop();
             execute_deferred_nav(nav);
         }
     }
@@ -1261,15 +1447,17 @@ static void tick_cb(lv_timer_t *t)
     }
 
     /* Living device idle state machine */
-    if (s_page == APP_UI_PAGE_AI && bsp_ai_is_active()) {
+    if ((s_page == APP_UI_PAGE_AI && bsp_ai_is_active()) || app_ui_aura_is_active()) {
         s_last_activity_ms = lv_tick_get();
     }
+    ai_overlay_sync_pill();
     uint32_t idle = lv_tick_get() - s_last_activity_ms;
-    if (s_page == APP_UI_PAGE_HOME && !s_ambient && idle >= AOD_IDLE_MS) {
+    if (s_page == APP_UI_PAGE_HOME && !s_ambient && !app_ui_aura_is_active() && idle >= AOD_IDLE_MS) {
         enter_ambient();
     } else if (s_page != APP_UI_PAGE_HOME && s_page != APP_UI_PAGE_DIAG &&
                s_page != APP_UI_PAGE_DOCK && idle >= AUTO_HOME_IDLE_MS &&
-               !app_ui_focus_is_running() && !(s_page == APP_UI_PAGE_AI && bsp_ai_is_active())) {
+               !app_ui_focus_is_running() && !app_ui_aura_is_active() &&
+               !(s_page == APP_UI_PAGE_AI && bsp_ai_is_active())) {
         bsp_wifi_time_status_t wt = {0};
         bsp_wifi_time_get_status(&wt);
         if (wt.state != BSP_WIFI_STATE_PORTAL) {
@@ -1308,6 +1496,7 @@ void app_ui_create(void)
     s_nav_stack[0] = APP_UI_PAGE_HOME;
     s_page = APP_UI_PAGE_HOME;
     build_home_container();
+    app_ui_aura_init();
 
     /* Enable continuous IMU polling for raise-to-wake, flip Pomodoro, and shake */
     bsp_imu_set_polling(true);

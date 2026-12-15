@@ -81,12 +81,26 @@ static void imu_cal_save_nvs(const imu_cal_blob_t *blob)
     nvs_close(h);
 }
 
+/* LSM6DSV16X Hardware Double-Tap (Back-of-Orb Z-axis) registers & tuning */
+#define LSM6DSV_REG_TAP_SRC             0x46
+#define LSM6DSV_REG_FUNCTIONS_ENABLE    0x50
+#define LSM6DSV_REG_TAP_CFG0            0x56
+#define LSM6DSV_REG_TAP_CFG1            0x57
+#define LSM6DSV_REG_TAP_CFG2            0x58
+#define LSM6DSV_REG_TAP_THS_6D          0x59
+#define LSM6DSV_REG_TAP_DUR             0x5A
+#define LSM6DSV_REG_WAKE_UP_THS         0x5B
+
+/* Z-axis tap threshold at +-4g FS: 1 LSB = 4g/32 = 0.125g -> 5 = 0.625g
+ * (responsive to gentle back-shell finger tap through enclosure). */
+#define IMU_BACK_TAP_THS_Z              5
+
 static esp_err_t lsm6dsv16x_configure(i2c_master_dev_handle_t dev)
 {
     /* CTRL3 (0x12): BDU=1 (bit6), IF_INC=1 (bit2) */
     ESP_RETURN_ON_ERROR(imu_write_reg(dev, 0x12, 0x44), TAG, "LSM CTRL3");
-    /* CTRL1 (0x10): Accel 120Hz High-Performance */
-    ESP_RETURN_ON_ERROR(imu_write_reg(dev, 0x10, 0x06), TAG, "LSM CTRL1");
+    /* CTRL1 (0x10): Accel 480Hz High-Performance (0x08) for crisp hardware double-tap */
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, 0x10, 0x08), TAG, "LSM CTRL1");
     /* CTRL2 (0x11): Gyro 120Hz High-Performance */
     ESP_RETURN_ON_ERROR(imu_write_reg(dev, 0x11, 0x06), TAG, "LSM CTRL2");
     /* CTRL6 (0x15): LPF1_G_BW=2 (~28Hz cutoff) | FS_G=+-500 dps (0x02 -> 17.5 mdps/LSB) */
@@ -95,6 +109,24 @@ static esp_err_t lsm6dsv16x_configure(i2c_master_dev_handle_t dev)
     ESP_RETURN_ON_ERROR(imu_write_reg(dev, 0x16, 0x01), TAG, "LSM CTRL7");
     /* CTRL8 (0x17): Accel FS = +-4g (0x01 -> 0.122 mg/LSB) */
     ESP_RETURN_ON_ERROR(imu_write_reg(dev, 0x17, 0x01), TAG, "LSM CTRL8");
+
+    /* Hardware Z-axis Double-Tap engine (back-of-orb wake):
+     * - FUNCTIONS_ENABLE (0x50): INTERRUPTS_ENABLE=1 (bit7)
+     * - TAP_CFG0 (0x56): TAP_Z_EN=1 (bit1) | LIR=1 (bit0 latched until TAP_SRC read)
+     * - TAP_THS_6D (0x59): TAP_THS_Z[4:0] = IMU_BACK_TAP_THS_Z
+     * - TAP_DUR (0x5A): DUR=7 (~467ms max gap) | QUIET=3 (~25ms) | SHOCK=3 (~50ms)
+     * - WAKE_UP_THS (0x5B): SINGLE_DOUBLE_TAP=1 (bit7) */
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_FUNCTIONS_ENABLE, 0x80), TAG, "LSM FUNC_EN");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_CFG0, 0x03), TAG, "LSM TAP_CFG0");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_CFG1, 0x00), TAG, "LSM TAP_CFG1");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_CFG2, 0x00), TAG, "LSM TAP_CFG2");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_THS_6D, IMU_BACK_TAP_THS_Z & 0x1F), TAG, "LSM TAP_THS_6D");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_DUR, 0x7F), TAG, "LSM TAP_DUR");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_WAKE_UP_THS, 0x80), TAG, "LSM WAKE_UP_THS");
+
+    /* Flush any stale boot tap latch */
+    uint8_t dummy = 0;
+    (void)imu_read_regs(dev, LSM6DSV_REG_TAP_SRC, &dummy, 1);
     return ESP_OK;
 }
 
@@ -172,6 +204,8 @@ static void imu_worker_task(void *arg)
     float filt_ax = 0.0f, filt_ay = 0.0f, filt_az = 1.0f;
     int64_t last_us = esp_timer_get_time();
     int64_t shake_hold_until_us = 0;
+    int64_t tap_suppress_until_us = last_us + 1500000LL; /* Ignore boot settling taps */
+    int64_t tap_cooldown_until_us = 0;
 
     /* ZUPT stationary counter */
     uint32_t still_frames = 0;
@@ -184,6 +218,7 @@ static void imu_worker_task(void *arg)
     while (1) {
         if (!s_polling_en && !s_cal_req) {
             last_us = esp_timer_get_time();
+            tap_suppress_until_us = last_us + 300000LL;
             still_frames = 0;
             vTaskDelay(pdMS_TO_TICKS(40));
             continue;
@@ -192,6 +227,7 @@ static void imu_worker_task(void *arg)
          * contends with 66Hz IMU bursts (matches diagnostic UI bus quietness). */
         if (s_vib_blank && !cal_active) {
             last_us = esp_timer_get_time();
+            tap_suppress_until_us = last_us + 450000LL;
             still_frames = 0;
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -308,12 +344,35 @@ static void imu_worker_task(void *arg)
                 if (shake_hits < 10) shake_hits++;
                 if (shake_hits >= 3) {
                     shake_hold_until_us = now + 500000LL;
+                    tap_suppress_until_us = now + 800000LL;
                     shake_hits = 0;
                 }
             } else if (shake_hits > 0) {
                 shake_hits--;
             }
 
+            if (cal_active) {
+                tap_suppress_until_us = now + 500000LL;
+            }
+
+            /* Hardware Z-axis back double-tap polling (LSM6DSV16X TAP_SRC 0x46, LIR=1).
+             * Always read to flush motor/shake-induced latches immediately. */
+            bool double_tap_fired = false;
+            uint8_t tap_src = 0;
+            if (s_data.type == BSP_IMU_TYPE_LSM6DSV16X && !s_vib_blank &&
+                imu_read_regs(s_imu_dev, LSM6DSV_REG_TAP_SRC, &tap_src, 1) == ESP_OK) {
+                if ((tap_src & 0x50U) == 0x50U && /* TAP_IA (bit6) | DOUBLE_TAP (bit4) */
+                    !cal_active &&
+                    now >= tap_suppress_until_us &&
+                    now >= tap_cooldown_until_us &&
+                    now >= shake_hold_until_us &&
+                    filt_az > -0.25f) {
+                    double_tap_fired = true;
+                    tap_cooldown_until_us = now + 1100000LL;
+                }
+            }
+
+            uint32_t tap_seq_log = 0;
             portENTER_CRITICAL(&s_imu_lock);
             s_data.ax = filt_ax;
             s_data.ay = filt_ay;
@@ -328,7 +387,17 @@ static void imu_worker_task(void *arg)
             s_data.shaking = (now < shake_hold_until_us);
             s_data.stationary = (still_frames > 25);
             s_data.sample_count++;
+            if (double_tap_fired) {
+                s_data.double_tap_seq++;
+                s_data.last_tap_src = tap_src;
+                tap_seq_log = s_data.double_tap_seq;
+            }
             portEXIT_CRITICAL(&s_imu_lock);
+
+            if (double_tap_fired) {
+                ESP_LOGI(TAG, "IMU back double-tap (TAP_SRC=0x%02X, seq=%lu, az=%.2f)",
+                         tap_src, (unsigned long)tap_seq_log, filt_az);
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(15)); /* ~66Hz clean Core 0 polling */

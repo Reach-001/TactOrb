@@ -4,7 +4,7 @@
 
 ## 1. 产品与范围
 
-TactOrb 是 AI 智能终端、触觉玩具、NFC 卡包与便携生产力外设的组合。视觉以 Soft Geometry / Material 3 Expressive 为主，交互强调 Apple 式信息层级、连续转场、触觉一致性。不复制现有系统。V2 已裁剪 Qvar、霍尔及不充电的壁挂检测，不得恢复这些依赖；P6 仅保留扩展。保留 BOOT 短按主页、长按 2.5 s 安全重启和 PWR 原逻辑；P5 侧键如现有硬件/驱动已确认可用，保留现有盲操切卡，不抢占 BOOT/PWR。
+TactOrb 是 AI 智能终端、触觉玩具、NFC 卡包与便携生产力外设的组合。视觉以 Soft Geometry / Material 3 Expressive 为主，交互强调 Apple 式信息层级、连续转场、触觉一致性。不复制现有系统。V2 已裁剪 Qvar、霍尔、不充电的壁挂检测以及 USB-C Host 数字音频，不得恢复这些依赖；P6 仅保留扩展。保留 BOOT 短按主页、长按 2.5 s 安全重启和 PWR 原逻辑；P5 侧键如现有硬件/驱动已确认可用，保留现有盲操切卡，不抢占 BOOT/PWR。
 
 ## 2. 全局设计 Token
 
@@ -83,9 +83,8 @@ TactOrb 是 AI 智能终端、触觉玩具、NFC 卡包与便携生产力外设�
 | DICE | 骰子/决策转盘 | 摇动动画、结果大字 | 仅应用内摇晃触发；结果确认后反馈，不承诺密码学随机 |
 | DOCK | 充电桌面 | 大号时钟/笑脸切换、电量和充电中标志 | P7 开始充电触发一次吸合感；支持手动离开，不假设物理上座检测可靠 |
 | SETTINGS | 设置 | 显示、触觉、手势、连接、关于、诊断入口 | 保留原 8 页诊断，诊断中屏蔽消费级体感自动跳转 |
-| USB_AUDIO | USB Host 音频 | 连接/供电/错误状态、音量（支持时） | 低优先；未完成的功能显示开发中，不做假连接 |
 
-应用中心采用分组入口，不把全部功能塞到首屏。建议首期首屏 AI / 卡包 / 专注 / 工具 / 玩具 / 设置；工具内 HID、TOTP、NFC 工具、USB 音频；玩具内 PET、RATCHET、WOODFISH、MAZE、DICE。原始 V2 中无天气、心率、消息中心等数据源，不作为必做功能。
+应用中心采用分组入口，不把全部功能塞到首屏。建议首期首屏 AI / 卡包 / 专注 / 工具 / 玩具 / 设置；工具内 HID、TOTP、NFC 工具；玩具内 PET、RATCHET、WOODFISH、MAZE、DICE。原始 V2 中无天气、心率、消息中心等数据源，不作为必做功能。
 
 ## 6. 核心交互状态机
 
@@ -139,7 +138,7 @@ ui/
                    orb_tile, orb_list, orb_dial, orb_wave, orb_face
   faces/           face_engine, soft_blocks, organic_orb, arc_dial
   screens/         home, quick, launcher, ai, wallet, nfc_tools, focus,
-                   hid, totp, pet, toys, dock, settings, usb_audio
+                   hid, totp, pet, toys, dock, settings
   bridge/          ui_model, service_events
 services/          existing audio, imu, nfc, haptic, power, connection,
                    timer, time, storage, hid, diagnostics
@@ -157,7 +156,7 @@ services/          existing audio, imu, nfc, haptic, power, connection,
 
 ## 9. 实施顺序与验收
 
-原 V2 功能优先级保持：AI → NFC → 宠物玩具 → 体感生产力 → 充电联动 → USB 音频。额外先搭一个最小 UI 外壳，避免后续各模块视觉不一致。
+原 V2 功能优先级保持：AI → NFC → 宠物玩具 → 体感生产力 → 充电联动（USB Host 音频已裁剪）。额外先搭一个最小 UI 外壳，避免后续各模块视觉不一致。
 
 - [ ] P0：统一主题、HOME/QUICK/LAUNCHER/WALLET/AI 路由、默认 F01、BOOT 返回与诊断入口，原驱动不回归。
 - [ ] P1：小智 AI 全状态、屏幕唤醒和双击、录音可见/停止、回复波形、触觉同步、离线/错误处理。
@@ -165,7 +164,6 @@ services/          existing audio, imu, nfc, haptic, power, connection,
 - [ ] P3：宠物、棘轮、木鱼、骰子、迷宫；F02 视差表盘；确认手势不串台、震动不自触发。
 - [ ] P4：番茄钟、HID 虚拟旋钮、TOTP、F03、抬腕亮屏；计时休眠恢复，未连接时无假成功。
 - [ ] P5：P7 充电桌面触发、去抖、满充/断开不可区分测试、手动退出、常亮保护。
-- [ ] P6：USB Host 音频页面与真实状态、限流/故障反馈；未实现时禁用入口或明确开发中。
 
 验收重点：连续切页无内存增长趋势；所有文字/触点不被圆屏截断；双击 AI 不被 LRA 自激触发；BOOT 长按不误触短按；NFC 切换失败不更新活动卡；计时器不随动画掉帧变慢；P7 高阻不误报离座；所有 UI 显示来自真实后端或明确标识模拟/未知。记录实测帧率、触控到反馈延迟、内存峰值、电流及温升。具体阈值由实机性能确定。
 

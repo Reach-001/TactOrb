@@ -68,6 +68,18 @@ void app_ui_wallet_set_initial_card(int card_idx);
 /** Trigger an immediate physical 3D dice roll when on the 3D dice page. */
 void app_ui_pages_dice_roll_now(void);
 
+typedef enum {
+    APP_UI_AI_WAKE_DEFAULT = 0,  /* Launcher / Dock button: bottom-center rim bloom */
+    APP_UI_AI_WAKE_BOOT,         /* Physical BOOT key (~6:45 / 112 deg): Siri edge eruption */
+    APP_UI_AI_WAKE_BACK_TAP,     /* Back-of-orb double-tap: center-out shockwave -> rim halo */
+} app_ui_ai_wake_src_t;
+
+/** Set the wake origin choreography to play on the next AI page build. */
+void app_ui_pages_ai_set_wake_src(app_ui_ai_wake_src_t src);
+
+/** Trigger a tactile concentric ripple when back-tapped while AI is already open. */
+void app_ui_pages_ai_pulse_back_tap(void);
+
 /** Toggle Pomodoro timer from IMU face-down flip gesture. */
 void app_ui_focus_toggle_from_flip(void);
 

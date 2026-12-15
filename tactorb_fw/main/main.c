@@ -379,7 +379,7 @@ void app_main(void)
              (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
              (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
-    ESP_LOGI(TAG, "TactOrb 1.43C ready! BOOT 1x = home, 2x = switch NFC card, hold 2.5s = reboot.");
+    ESP_LOGI(TAG, "TactOrb 1.43C ready! BOOT 1x = home / AI (on awake home), 2x = switch NFC card, hold 2.5s = reboot.");
 
     /* Core 0 physical BOOT button supervisor (20ms poll):
      * - Single short press (<2.5s, no 2nd press within 340ms): return to HOME / wake AOD

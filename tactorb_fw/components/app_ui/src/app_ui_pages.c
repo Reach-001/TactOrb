@@ -1474,8 +1474,6 @@ static void build_tools(lv_obj_t *parent)
     menu_item(parent, "创意旋钮", 85, 105, 296, 78, th->blue, th->on_blue);
     menu_item(parent, "动态令牌", 48, 194, 181, 89, th->surface, th->label);
     menu_item(parent, "NFC 工具", 237, 194, 181, 89, th->surface, th->label);
-    lv_obj_t *usb = edge_btn_create(parent, "USB 音频", th->surface, th->label, NULL);
-    lv_obj_add_event_cb(usb, menu_stub, LV_EVENT_CLICKED, (void *)"USB 音频");
 }
 static void build_toys(lv_obj_t *parent)
 {
@@ -1495,18 +1493,88 @@ static void build_toys(lv_obj_t *parent)
 
 /* ================= WALLET (implemented in app_ui_wallet.c) ================= */
 
-/* ================= AI (Interactive XiaoZhi Voice & MCP Companion Orb) ================= */
+/* ================= AI (Apple Siri Halo Wake + 40FPS Soft Orb Companion) ================= */
+
+/* Physical BOOT key on 1.43C sits between 6 and 9 o'clock, close to 6 (~6:45 -> 112 deg).
+ * LVGL arc angles: 0=3 o'clock, 90=6 o'clock, 180=9 o'clock, 270=12 o'clock (CW). */
+#define AI_WAKE_BOOT_ANGLE_DEG     112
+#define AI_WAKE_BOOT_ORIGIN_X      146  /* 233 + 233*cos(112 deg) */
+#define AI_WAKE_BOOT_ORIGIN_Y      449  /* 233 + 233*sin(112 deg) */
+#define AI_WAKE_DEF_ANGLE_DEG      90
+#define AI_WAKE_DEF_ORIGIN_X       233
+#define AI_WAKE_DEF_ORIGIN_Y       458
+#define AI_ORB_CX                  233
+#define AI_ORB_CY                  199  /* LV_ALIGN_CENTER, y_ofs = -34 */
+#define AI_ANIM_PERIOD_MS          25   /* 40 FPS silky fluid motion (active only on AI page) */
 
 static bool s_ai_page_open = false;
+static app_ui_ai_wake_src_t s_ai_pending_wake = APP_UI_AI_WAKE_DEFAULT;
+static app_ui_ai_wake_src_t s_ai_wake_src = APP_UI_AI_WAKE_DEFAULT;
+
+static lv_timer_t *s_ai_anim_timer = NULL;
+static lv_obj_t *s_ai_iris = NULL;
+static lv_obj_t *s_ai_rim_cw = NULL;
+static lv_obj_t *s_ai_rim_ccw = NULL;
+static lv_obj_t *s_ai_ripple[2] = {0};
 static lv_obj_t *s_ai_state_lbl = NULL;
 static lv_obj_t *s_ai_notice_lbl = NULL;
+static lv_obj_t *s_ai_hint_lbl = NULL;
 static lv_obj_t *s_ai_code_lbl = NULL;
 static lv_obj_t *s_ai_halo = NULL;
 static lv_obj_t *s_ai_orb = NULL;
 static lv_obj_t *s_ai_bars[5] = {0};
+static lv_obj_t *s_ai_eye_l = NULL;
+static lv_obj_t *s_ai_eye_r = NULL;
+static lv_obj_t *s_ai_mouth = NULL;
+
 static bsp_ai_state_t s_ai_last_state = BSP_AI_STATE_IDLE;
 static bsp_ai_emotion_t s_ai_last_emo = BSP_AI_EMO_NEUTRAL;
 static uint32_t s_ai_last_text_seq = 0;
+
+/* Real-time wake & morph kinematics */
+static uint32_t s_ai_wake_t0_ms = 0;
+static bool s_ai_backdrop_done = false;
+static uint32_t s_ai_ripple_t0_ms = 0;
+static bool s_ai_ripple_active = false;
+static int16_t s_ai_ripple_ox = 233;
+static int16_t s_ai_ripple_oy = 233;
+static int16_t s_ai_ripple_max_sz = 456;
+static float s_ai_smooth_amp = 0.0f;
+static float s_ai_orb_w = 128.0f;
+static float s_ai_orb_h = 128.0f;
+static float s_ai_orb_r = 64.0f;
+static uint16_t s_ai_rim_rot = 0;
+static uint32_t s_ai_next_blink_ms = 0;
+static uint32_t s_ai_blink_t0_ms = 0;
+static bool s_ai_rim_last_full = false;
+static uint8_t s_ai_rim_last_w = 0;
+static lv_opa_t s_ai_rim_last_opa = 0;
+static uint32_t s_ai_rim_last_col = 0xFFFFFFFFU;
+
+void app_ui_pages_ai_set_wake_src(app_ui_ai_wake_src_t src)
+{
+    s_ai_pending_wake = src;
+}
+
+void app_ui_pages_ai_pulse_back_tap(void)
+{
+    if (!s_ai_page_open || !s_ai_ripple[0]) return;
+    s_ai_ripple_ox = 233;
+    s_ai_ripple_oy = 233;
+    s_ai_ripple_max_sz = 448;
+    s_ai_ripple_t0_ms = lv_tick_get();
+    s_ai_ripple_active = true;
+}
+
+static void ai_y_cb(void *var, int32_t v)
+{
+    lv_obj_set_y((lv_obj_t *)var, (lv_coord_t)v);
+}
+
+static void ai_text_opa_cb(void *var, int32_t v)
+{
+    lv_obj_set_style_text_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
+}
 
 static void on_ai_orb_clicked(lv_event_t *e)
 {
@@ -1519,22 +1587,46 @@ static void on_ai_orb_clicked(lv_event_t *e)
 static lv_color_t ai_accent_color(const app_ui_theme_t *th, bsp_ai_state_t st, bsp_ai_emotion_t emo)
 {
     switch (st) {
+    case BSP_AI_STATE_CONNECTING: return th->accent;
     case BSP_AI_STATE_LISTENING:  return th->green;
     case BSP_AI_STATE_THINKING:   return th->blue;
     case BSP_AI_STATE_ACTIVATING: return th->yellow;
-    case BSP_AI_STATE_ERROR:      return lv_color_hex(0xE88282);
+    case BSP_AI_STATE_ERROR:      return th->error;
     case BSP_AI_STATE_SPEAKING:
         switch (emo) {
         case BSP_AI_EMO_HAPPY:
-        case BSP_AI_EMO_LOVING:    return th->accent;
-        case BSP_AI_EMO_SURPRISED: return th->yellow;
+        case BSP_AI_EMO_LOVING:    return th->yellow;
+        case BSP_AI_EMO_SURPRISED: return th->accent;
         case BSP_AI_EMO_THINKING:  return th->blue;
         case BSP_AI_EMO_SAD:
-        case BSP_AI_EMO_ANGRY:     return lv_color_hex(0xF09B9B);
+        case BSP_AI_EMO_ANGRY:     return th->error;
         default:                   return th->pink;
         }
     default:
         return th->pink;
+    }
+}
+
+static lv_color_t ai_ink_color(const app_ui_theme_t *th, bsp_ai_state_t st, bsp_ai_emotion_t emo)
+{
+    switch (st) {
+    case BSP_AI_STATE_CONNECTING: return th->on_accent;
+    case BSP_AI_STATE_LISTENING:  return th->on_green;
+    case BSP_AI_STATE_THINKING:   return th->on_blue;
+    case BSP_AI_STATE_ACTIVATING: return th->on_yellow;
+    case BSP_AI_STATE_ERROR:      return th->on_error;
+    case BSP_AI_STATE_SPEAKING:
+        switch (emo) {
+        case BSP_AI_EMO_HAPPY:
+        case BSP_AI_EMO_LOVING:    return th->on_yellow;
+        case BSP_AI_EMO_SURPRISED: return th->on_accent;
+        case BSP_AI_EMO_THINKING:  return th->on_blue;
+        case BSP_AI_EMO_SAD:
+        case BSP_AI_EMO_ANGRY:     return th->on_error;
+        default:                   return th->on_pink;
+        }
+    default:
+        return th->on_pink;
     }
 }
 
@@ -1552,18 +1644,90 @@ static const char *ai_state_title(bsp_ai_state_t st)
     }
 }
 
-static void tick_ai(void)
+static lv_obj_t *ai_create_rim_arc(lv_obj_t *parent, lv_color_t col)
 {
-    if (!s_ai_orb || !s_ai_bars[0]) return;
+    lv_obj_t *arc = lv_arc_create(parent);
+    lv_obj_set_size(arc, 462, 462);
+    lv_obj_set_pos(arc, 2, 2);
+    lv_arc_set_bg_angles(arc, 0, 360);
+    lv_arc_set_angles(arc, 0, 0);
+    lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(arc, 0, 0);
+    lv_obj_set_style_pad_all(arc, 0, 0);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(arc, 0, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(arc, col, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(arc, 9, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(arc, 0, LV_PART_KNOB);
+    lv_obj_clear_flag(arc, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    return arc;
+}
+
+static void ai_update_ripples(uint32_t now, lv_color_t col0, lv_color_t col1)
+{
+    if (!s_ai_ripple_active) return;
+    uint32_t el = now - s_ai_ripple_t0_ms;
+    bool any_live = false;
+    static const uint32_t delays[2] = { 0, 52 };
+    const uint32_t dur = 260;
+
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *r = s_ai_ripple[i];
+        if (!r) continue;
+        if (el < delays[i]) {
+            lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
+            any_live = true;
+            continue;
+        }
+        uint32_t dt = el - delays[i];
+        if (dt >= dur) {
+            lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        any_live = true;
+        float u = (float)dt / (float)dur;
+        float inv = 1.0f - u;
+        float ease = 1.0f - inv * inv * inv; /* cubic ease-out */
+        int sz = 24 + (int)((float)(s_ai_ripple_max_sz - 24) * ease);
+        int opa = (int)(240.0f * inv * inv);
+        int bw = (u < 0.35f) ? 5 : ((u < 0.70f) ? 4 : 3);
+        lv_obj_clear_flag(r, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_size(r, (lv_coord_t)sz, (lv_coord_t)sz);
+        lv_obj_set_pos(r, (lv_coord_t)(s_ai_ripple_ox - sz / 2),
+                          (lv_coord_t)(s_ai_ripple_oy - sz / 2));
+        lv_obj_set_style_border_width(r, (lv_coord_t)bw, 0);
+        lv_obj_set_style_border_color(r, i == 0 ? col0 : col1, 0);
+        lv_obj_set_style_border_opa(r, (lv_opa_t)opa, 0);
+    }
+
+    if (!any_live) {
+        s_ai_ripple_active = false;
+    }
+}
+
+static void ai_anim_step(void)
+{
+    if (!s_ai_page_open || !s_ai_orb || !s_ai_bars[0]) return;
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
     bsp_ai_status_t st = {0};
     bsp_ai_get_status(&st);
 
-    /* 1. Update accent color & status header when state/emotion changes */
-    if (st.state != s_ai_last_state || st.emotion != s_ai_last_emo) {
+    uint32_t now = lv_tick_get();
+    uint32_t wake_el = now - s_ai_wake_t0_ms;
+
+    /* 1. State / emotion transitions: recolor orb, halo, ink & fire tactile listening cue */
+    bool state_changed = (st.state != s_ai_last_state);
+    bool emo_changed   = (st.emotion != s_ai_last_emo);
+    if (state_changed || emo_changed) {
+        bsp_ai_state_t prev_st = s_ai_last_state;
         s_ai_last_state = st.state;
         s_ai_last_emo = st.emotion;
+
         lv_color_t col = ai_accent_color(th, st.state, st.emotion);
+        lv_color_t ink = ai_ink_color(th, st.state, st.emotion);
         lv_obj_set_style_bg_color(s_ai_orb, col, 0);
         if (s_ai_halo) {
             lv_obj_set_style_bg_color(s_ai_halo, col, 0);
@@ -1573,144 +1737,655 @@ static void tick_ai(void)
             lv_label_set_text(s_ai_state_lbl, ai_state_title(st.state));
             lv_obj_set_style_text_color(s_ai_state_lbl, col, 0);
         }
-        if (s_ai_code_lbl) {
-            if (st.state == BSP_AI_STATE_ACTIVATING && st.activation_code[0]) {
-                lv_label_set_text(s_ai_code_lbl, st.activation_code);
-                lv_obj_clear_flag(s_ai_code_lbl, LV_OBJ_FLAG_HIDDEN);
-                for (int i = 0; i < 5; i++) lv_obj_add_flag(s_ai_bars[i], LV_OBJ_FLAG_HIDDEN);
+        for (int i = 0; i < 5; i++) {
+            if (s_ai_bars[i]) lv_obj_set_style_bg_color(s_ai_bars[i], ink, 0);
+        }
+        if (s_ai_eye_l) lv_obj_set_style_bg_color(s_ai_eye_l, ink, 0);
+        if (s_ai_eye_r) lv_obj_set_style_bg_color(s_ai_eye_r, ink, 0);
+        if (s_ai_mouth) lv_obj_set_style_bg_color(s_ai_mouth, ink, 0);
+        if (s_ai_code_lbl) lv_obj_set_style_text_color(s_ai_code_lbl, ink, 0);
+
+        /* Show bottom hint only when idle/connecting/error; keep conversation spacious */
+        if (s_ai_hint_lbl) {
+            bool show_hint = (st.state == BSP_AI_STATE_READY ||
+                              st.state == BSP_AI_STATE_ERROR ||
+                              st.state == BSP_AI_STATE_CONNECTING);
+            if (show_hint) lv_obj_clear_flag(s_ai_hint_lbl, LV_OBJ_FLAG_HIDDEN);
+            else           lv_obj_add_flag(s_ai_hint_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        /* Subtle blind-operable haptic cue when channel opens and mic begins listening */
+        if (state_changed && st.state == BSP_AI_STATE_LISTENING &&
+            prev_st != (bsp_ai_state_t)(-1) && wake_el >= 180) {
+            bsp_haptic_play_async(HAP_TAP);
+        }
+
+        /* Force rim color refresh on next steady-state pass */
+        s_ai_rim_last_col = 0xFFFFFFFFU;
+    }
+
+    /* 2. Subtitle update with soft upward float & fade-in */
+    if (s_ai_notice_lbl && st.text_seq != s_ai_last_text_seq) {
+        s_ai_last_text_seq = st.text_seq;
+        lv_label_set_text(s_ai_notice_lbl, st.subtitle[0] ? st.subtitle : "轻点光球开始说话");
+        if (wake_el >= 220) {
+            lv_anim_del(s_ai_notice_lbl, ai_y_cb);
+            lv_anim_del(s_ai_notice_lbl, ai_text_opa_cb);
+            lv_anim_t ay;
+            lv_anim_init(&ay);
+            lv_anim_set_var(&ay, s_ai_notice_lbl);
+            lv_anim_set_exec_cb(&ay, ai_y_cb);
+            lv_anim_set_values(&ay, 320, 310);
+            lv_anim_set_time(&ay, 160);
+            lv_anim_set_path_cb(&ay, lv_anim_path_ease_out);
+            lv_anim_start(&ay);
+
+            lv_anim_t ao;
+            lv_anim_init(&ao);
+            lv_anim_set_var(&ao, s_ai_notice_lbl);
+            lv_anim_set_exec_cb(&ao, ai_text_opa_cb);
+            lv_anim_set_values(&ao, 60, 255);
+            lv_anim_set_time(&ao, 160);
+            lv_anim_set_path_cb(&ao, lv_anim_path_ease_out);
+            lv_anim_start(&ao);
+        }
+    }
+
+    /* 3. Fast-attack / slow-release audio envelope smoothing (eliminates 10Hz jitter!) */
+    bool live_audio = (st.state == BSP_AI_STATE_LISTENING || st.state == BSP_AI_STATE_SPEAKING);
+    float raw_amp = live_audio ? (float)st.audio_level : 0.0f;
+    float alpha = (raw_amp > s_ai_smooth_amp) ? 0.50f : 0.16f;
+    s_ai_smooth_amp += (raw_amp - s_ai_smooth_amp) * alpha;
+    if (s_ai_smooth_amp < 0.5f) s_ai_smooth_amp = 0.0f;
+    int amp = (int)s_ai_smooth_amp;
+
+    /* 4. Opaque circular iris wipe over live watch face (0..235ms) -> pure AMOLED 60FPS! */
+    if (!s_ai_backdrop_done) {
+        const uint32_t iris_delay = (s_ai_wake_src == APP_UI_AI_WAKE_BACK_TAP) ? 25 : 40;
+        const uint32_t iris_dur = 195;
+        if (wake_el >= iris_delay + iris_dur) {
+            s_ai_backdrop_done = true;
+            if (s_ai_iris) lv_obj_add_flag(s_ai_iris, LV_OBJ_FLAG_HIDDEN);
+            app_ui_ai_backdrop_settled();
+        } else if (s_ai_iris && wake_el >= iris_delay) {
+            float u = (float)(wake_el - iris_delay) / (float)iris_dur;
+            float inv = 1.0f - u;
+            float ease = 1.0f - inv * inv * inv;
+            int sx = (s_ai_wake_src == APP_UI_AI_WAKE_BOOT) ? AI_WAKE_BOOT_ORIGIN_X
+                   : ((s_ai_wake_src == APP_UI_AI_WAKE_DEFAULT) ? AI_WAKE_DEF_ORIGIN_X : 233);
+            int sy = (s_ai_wake_src == APP_UI_AI_WAKE_BOOT) ? AI_WAKE_BOOT_ORIGIN_Y
+                   : ((s_ai_wake_src == APP_UI_AI_WAKE_DEFAULT) ? AI_WAKE_DEF_ORIGIN_Y : 233);
+            int cx = sx + (int)((float)(233 - sx) * ease);
+            int cy = sy + (int)((float)(233 - sy) * ease);
+            int sz = 32 + (int)((476.0f - 32.0f) * ease);
+            lv_obj_clear_flag(s_ai_iris, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_size(s_ai_iris, (lv_coord_t)sz, (lv_coord_t)sz);
+            lv_obj_set_pos(s_ai_iris, (lv_coord_t)(cx - sz / 2), (lv_coord_t)(cy - sz / 2));
+        }
+    }
+
+    /* 5. Origin shockwave ripples (wake eruption or in-AI back-tap pulse) */
+    ai_update_ripples(now, th->accent, th->pink);
+
+    /* 6. Dual-arm Apple Siri bezel edge halo:
+     *    - Wake phase (0..260ms): dual pastel arcs erupt from BOOT(112 deg) or poles (back-tap)
+     *    - Steady-state (>260ms): state-driven bezel ring / orbiting arcs / mic-reactive breath */
+    lv_color_t state_col = ai_accent_color(th, st.state, st.emotion);
+    if (wake_el < 260 && s_ai_rim_cw && s_ai_rim_ccw) {
+        const uint32_t rim_delay = (s_ai_wake_src == APP_UI_AI_WAKE_BACK_TAP) ? 55 : 0;
+        const uint32_t rim_dur   = (s_ai_wake_src == APP_UI_AI_WAKE_BACK_TAP) ? 205 : 250;
+        if (wake_el < rim_delay) {
+            lv_obj_add_flag(s_ai_rim_cw, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_ai_rim_ccw, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            float u = (float)(wake_el - rim_delay) / (float)rim_dur;
+            if (u > 1.0f) u = 1.0f;
+            float inv = 1.0f - u;
+            float ease = 1.0f - inv * inv * inv;
+            uint16_t span = (uint16_t)(6.0f + 178.0f * ease); /* meets seamlessly at opposite edge */
+            uint8_t rw = (uint8_t)(11.0f - 5.0f * u);         /* bold 11px arrival -> sleek 6px */
+
+            lv_obj_clear_flag(s_ai_rim_cw, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_ai_rim_ccw, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_arc_width(s_ai_rim_cw, rw, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_width(s_ai_rim_ccw, rw, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_opa(s_ai_rim_cw, LV_OPA_COVER, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_opa(s_ai_rim_ccw, LV_OPA_COVER, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_color(s_ai_rim_cw, th->accent, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_color(s_ai_rim_ccw,
+                s_ai_wake_src == APP_UI_AI_WAKE_BOOT ? th->blue : th->pink, LV_PART_INDICATOR);
+
+            if (s_ai_wake_src == APP_UI_AI_WAKE_BACK_TAP) {
+                /* Symmetrical dual poles wrap the rim as center shockwave arrives */
+                lv_arc_set_rotation(s_ai_rim_cw, 90);
+                lv_arc_set_angles(s_ai_rim_cw, 0, span);
+                lv_arc_set_rotation(s_ai_rim_ccw, 270);
+                lv_arc_set_angles(s_ai_rim_ccw, 0, span);
             } else {
-                lv_obj_add_flag(s_ai_code_lbl, LV_OBJ_FLAG_HIDDEN);
-                for (int i = 0; i < 5; i++) lv_obj_clear_flag(s_ai_bars[i], LV_OBJ_FLAG_HIDDEN);
+                /* True Siri eruption: both arms race CW & CCW from BOOT (112 deg) / bottom (90 deg) */
+                uint16_t orig = (s_ai_wake_src == APP_UI_AI_WAKE_BOOT)
+                                ? AI_WAKE_BOOT_ANGLE_DEG : AI_WAKE_DEF_ANGLE_DEG;
+                lv_arc_set_rotation(s_ai_rim_cw, orig);
+                lv_arc_set_angles(s_ai_rim_cw, 0, span);
+                lv_arc_set_rotation(s_ai_rim_ccw, orig);
+                lv_arc_set_angles(s_ai_rim_ccw, (uint16_t)(360 - span), 360);
+            }
+            s_ai_rim_last_full = false;
+            s_ai_rim_last_col = 0xFFFFFFFFU;
+        }
+    } else if (s_ai_rim_cw && s_ai_rim_ccw) {
+        if (st.state == BSP_AI_STATE_CONNECTING || st.state == BSP_AI_STATE_THINKING) {
+            uint16_t step = (st.state == BSP_AI_STATE_THINKING) ? 5 : 6;
+            s_ai_rim_rot = (uint16_t)((s_ai_rim_rot + step) % 360);
+            uint16_t a_len = (st.state == BSP_AI_STATE_THINKING) ? 74 : 96;
+            uint16_t b_len = (st.state == BSP_AI_STATE_THINKING) ? 74 : 38;
+            lv_obj_clear_flag(s_ai_rim_cw, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_ai_rim_ccw, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_arc_color(s_ai_rim_cw, state_col, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_color(s_ai_rim_ccw,
+                st.state == BSP_AI_STATE_THINKING ? th->accent : th->blue, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_width(s_ai_rim_cw, 6, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_width(s_ai_rim_ccw, st.state == BSP_AI_STATE_THINKING ? 6 : 4, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_opa(s_ai_rim_cw, 230, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_opa(s_ai_rim_ccw, st.state == BSP_AI_STATE_THINKING ? 185 : 120, LV_PART_INDICATOR);
+            lv_arc_set_rotation(s_ai_rim_cw, s_ai_rim_rot);
+            lv_arc_set_angles(s_ai_rim_cw, 0, a_len);
+            lv_arc_set_rotation(s_ai_rim_ccw, (uint16_t)((s_ai_rim_rot + 180) % 360));
+            lv_arc_set_angles(s_ai_rim_ccw, 0, b_len);
+            s_ai_rim_last_full = false;
+            s_ai_rim_last_col = 0xFFFFFFFFU;
+        } else {
+            uint8_t rw = 4;
+            lv_opa_t ropa = 160;
+            if (st.state == BSP_AI_STATE_LISTENING || st.state == BSP_AI_STATE_SPEAKING) {
+                rw = (uint8_t)(4 + (amp * 6) / 100);
+                ropa = (lv_opa_t)(145 + (amp * 110) / 100);
+            } else if (st.state == BSP_AI_STATE_READY) {
+                rw = 3;
+                ropa = 50;
+            } else {
+                rw = 5;
+                ropa = 195;
+            }
+            uint32_t col_u32 = lv_color_to32(state_col);
+            lv_obj_add_flag(s_ai_rim_ccw, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_ai_rim_cw, LV_OBJ_FLAG_HIDDEN);
+            if (!s_ai_rim_last_full) {
+                lv_arc_set_rotation(s_ai_rim_cw, 0);
+                lv_arc_set_angles(s_ai_rim_cw, 0, 360);
+                s_ai_rim_last_full = true;
+            }
+            if (col_u32 != s_ai_rim_last_col) {
+                lv_obj_set_style_arc_color(s_ai_rim_cw, state_col, LV_PART_INDICATOR);
+                s_ai_rim_last_col = col_u32;
+            }
+            if (rw != s_ai_rim_last_w) {
+                lv_obj_set_style_arc_width(s_ai_rim_cw, rw, LV_PART_INDICATOR);
+                s_ai_rim_last_w = rw;
+            }
+            if (ropa != s_ai_rim_last_opa) {
+                lv_obj_set_style_arc_opa(s_ai_rim_cw, ropa, LV_PART_INDICATOR);
+                s_ai_rim_last_opa = ropa;
             }
         }
     }
 
-    /* 2. Update 2-line live Chinese subtitle when new ASR/TTS text arrives */
-    if (s_ai_notice_lbl && st.text_seq != s_ai_last_text_seq) {
-        s_ai_last_text_seq = st.text_seq;
-        lv_label_set_text(s_ai_notice_lbl, st.subtitle[0] ? st.subtitle : "轻点光球开始说话");
+    /* 7. Fade in top/bottom text cleanly after wake iris opens (160..320ms) */
+    if (wake_el <= 330) {
+        lv_opa_t topa = 0;
+        if (wake_el >= 160) {
+            uint32_t td = wake_el - 160;
+            topa = (td >= 160) ? LV_OPA_COVER : (lv_opa_t)((td * 255U) / 160U);
+        }
+        if (s_ai_state_lbl) lv_obj_set_style_text_opa(s_ai_state_lbl, topa, 0);
+        if (s_ai_notice_lbl) lv_obj_set_style_text_opa(s_ai_notice_lbl, topa, 0);
+        if (s_ai_hint_lbl) lv_obj_set_style_text_opa(s_ai_hint_lbl, topa, 0);
     }
 
-    /* 3. Real-time acoustic 5-bar waveform & concentric halo breathing */
-    uint32_t ms = lv_tick_get();
-    float phase = (float)ms * 0.006f;
-    bool live_audio = (st.state == BSP_AI_STATE_LISTENING || st.state == BSP_AI_STATE_SPEAKING);
-    int amp = live_audio ? (int)st.audio_level : 0;
+    /* 8. Soft Orb Shape Morphing (40FPS smooth exponential morph + wake spring pop-in) */
+    float phase = (float)now * 0.0055f;
+    float tgt_w = 128.0f, tgt_h = 128.0f, tgt_r = 64.0f;
+    switch (st.state) {
+    case BSP_AI_STATE_CONNECTING:
+        tgt_w = 108.0f; tgt_h = 108.0f; tgt_r = 36.0f; /* soft squircle */
+        break;
+    case BSP_AI_STATE_LISTENING:
+        tgt_w = 152.0f + (float)amp * 0.14f;
+        tgt_h = 116.0f + (float)amp * 0.10f;
+        tgt_r = tgt_h * 0.5f;                          /* organic breathing capsule */
+        break;
+    case BSP_AI_STATE_THINKING:
+        tgt_w = 116.0f + sinf(phase * 1.6f) * 4.0f;
+        tgt_h = 116.0f - sinf(phase * 1.6f) * 4.0f;
+        tgt_r = 38.0f;                                 /* playful pulsing squircle */
+        break;
+    case BSP_AI_STATE_SPEAKING: {
+        float pulse = (float)amp * 0.14f + sinf(phase * 1.4f) * 2.5f;
+        tgt_w = 136.0f + pulse;
+        tgt_h = 136.0f + pulse;
+        tgt_r = tgt_h * 0.5f;                          /* lively full orb */
+        break;
+    }
+    case BSP_AI_STATE_ACTIVATING:
+    case BSP_AI_STATE_ERROR:
+        tgt_w = 134.0f; tgt_h = 134.0f; tgt_r = 67.0f;
+        break;
+    default: { /* READY */
+        float idle_b = sinf(phase * 0.65f) * 3.0f;
+        tgt_w = 128.0f + idle_b;
+        tgt_h = 128.0f + idle_b;
+        tgt_r = tgt_h * 0.5f;
+        break;
+    }
+    }
+
+    s_ai_orb_w += (tgt_w - s_ai_orb_w) * 0.22f;
+    s_ai_orb_h += (tgt_h - s_ai_orb_h) * 0.22f;
+    s_ai_orb_r += (tgt_r - s_ai_orb_r) * 0.22f;
+
+    float wake_scale = 1.0f;
+    int orb_cx = AI_ORB_CX;
+    int orb_cy = AI_ORB_CY;
+    if (wake_el < 85) {
+        lv_obj_add_flag(s_ai_orb, LV_OBJ_FLAG_HIDDEN);
+        if (s_ai_halo) lv_obj_add_flag(s_ai_halo, LV_OBJ_FLAG_HIDDEN);
+        return;
+    } else {
+        lv_obj_clear_flag(s_ai_orb, LV_OBJ_FLAG_HIDDEN);
+        if (s_ai_halo) lv_obj_clear_flag(s_ai_halo, LV_OBJ_FLAG_HIDDEN);
+        if (wake_el < 340) {
+            float u = (float)(wake_el - 85) / 255.0f;
+            float inv = 1.0f - u;
+            float ease = 1.0f - inv * inv * inv;
+            /* Gentle spring overshoot (~1.08x peak) */
+            wake_scale = 0.24f + 0.76f * ease + 0.14f * sinf(u * 3.14159f) * inv;
+            int start_cx = (s_ai_wake_src == APP_UI_AI_WAKE_BOOT) ? 202 : AI_ORB_CX;
+            int start_cy = (s_ai_wake_src == APP_UI_AI_WAKE_BOOT) ? 260
+                         : ((s_ai_wake_src == APP_UI_AI_WAKE_DEFAULT) ? 248 : 216);
+            orb_cx = start_cx + (int)((float)(AI_ORB_CX - start_cx) * ease);
+            orb_cy = start_cy + (int)((float)(AI_ORB_CY - start_cy) * ease);
+        }
+    }
+
+    int cur_w = (int)(s_ai_orb_w * wake_scale);
+    int cur_h = (int)(s_ai_orb_h * wake_scale);
+    int cur_r = (int)(s_ai_orb_r * wake_scale);
+    if (cur_w < 24) cur_w = 24;
+    if (cur_h < 24) cur_h = 24;
+    if (cur_r > cur_h / 2) cur_r = cur_h / 2;
+
+    lv_obj_set_size(s_ai_orb, (lv_coord_t)cur_w, (lv_coord_t)cur_h);
+    lv_obj_set_pos(s_ai_orb, (lv_coord_t)(orb_cx - cur_w / 2), (lv_coord_t)(orb_cy - cur_h / 2));
+    lv_obj_set_style_radius(s_ai_orb, (lv_coord_t)cur_r, 0);
 
     if (s_ai_halo) {
-        int breath = (int)(sinf(phase) * (st.state == BSP_AI_STATE_THINKING ? 14.0f : 7.0f));
-        int halo_sz = 186 + breath + (amp * 36) / 100;
-        if (halo_sz < 174) halo_sz = 174;
-        if (halo_sz > 236) halo_sz = 236;
-        lv_obj_set_size(s_ai_halo, (lv_coord_t)halo_sz, (lv_coord_t)halo_sz);
-        lv_obj_align(s_ai_halo, LV_ALIGN_CENTER, 0, -34);
+        int breath = (int)(sinf(phase) * (st.state == BSP_AI_STATE_THINKING ? 12.0f : 6.0f));
+        int extra = 44 + breath + (amp * 34) / 100;
+        int hw = cur_w + (int)((float)extra * wake_scale);
+        int hh = cur_h + (int)((float)extra * wake_scale);
+        int hr = cur_r + (int)((float)(extra / 2) * wake_scale);
+        if (hw > 246) hw = 246;
+        if (hh > 236) hh = 236;
+        lv_obj_set_size(s_ai_halo, (lv_coord_t)hw, (lv_coord_t)hh);
+        lv_obj_set_pos(s_ai_halo, (lv_coord_t)(orb_cx - hw / 2), (lv_coord_t)(orb_cy - hh / 2));
+        lv_obj_set_style_radius(s_ai_halo, (lv_coord_t)hr, 0);
     }
 
-    static const int base_h[5] = { 16, 28, 40, 28, 16 };
-    for (int i = 0; i < 5; i++) {
-        if (!s_ai_bars[i]) continue;
-        float speed = (st.state == BSP_AI_STATE_THINKING) ? 1.8f : 1.0f;
-        int wave = (int)(sinf(phase * speed + (float)i * 0.95f) * (live_audio ? 7.0f : 4.5f));
-        int boost = (i == 2) ? ((amp * 34) / 100)
-                  : ((i == 1 || i == 3) ? ((amp * 24) / 100) : ((amp * 14) / 100));
-        int h = base_h[i] + wave + boost;
-        if (st.state == BSP_AI_STATE_ERROR) h = 10;
-        if (h < 10) h = 10;
-        if (h > 68) h = 68;
-        lv_obj_set_size(s_ai_bars[i], 9, (lv_coord_t)h);
-        lv_obj_set_y(s_ai_bars[i], (lv_coord_t)(66 - h / 2));
+    /* 9. Inner Orb Expression:
+     *    - ACTIVATING: 6-digit bind code
+     *    - LISTENING / CONNECTING / ERROR: 5 organic acoustic capsule droplets
+     *    - READY / THINKING / SPEAKING: minimalist Soft Orb geometric eyes + reactive mouth */
+    bool show_code = (st.state == BSP_AI_STATE_ACTIVATING && st.activation_code[0]);
+    bool show_bars = !show_code && (st.state == BSP_AI_STATE_LISTENING ||
+                                    st.state == BSP_AI_STATE_CONNECTING ||
+                                    st.state == BSP_AI_STATE_ERROR);
+    bool show_face = !show_code && !show_bars && (wake_el >= 150);
+
+    if (s_ai_code_lbl) {
+        if (show_code) {
+            lv_label_set_text(s_ai_code_lbl, st.activation_code);
+            lv_obj_clear_flag(s_ai_code_lbl, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_ai_code_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
     }
+
+    if (show_bars && wake_el >= 140) {
+        int spacing = (cur_w - 44) / 4;
+        if (spacing < 14) spacing = 14;
+        if (spacing > 22) spacing = 22;
+        int start_x = (cur_w - (4 * spacing + 10)) / 2;
+        for (int i = 0; i < 5; i++) {
+            lv_obj_t *bar = s_ai_bars[i];
+            if (!bar) continue;
+            lv_obj_clear_flag(bar, LV_OBJ_FLAG_HIDDEN);
+            int h = 10;
+            if (st.state == BSP_AI_STATE_CONNECTING) {
+                float wv = (sinf(phase * 1.9f - (float)i * 0.85f) + 1.0f) * 0.5f;
+                h = 10 + (int)(wv * 16.0f);
+            } else if (st.state == BSP_AI_STATE_LISTENING) {
+                static const float weight[5] = { 0.42f, 0.78f, 1.00f, 0.78f, 0.42f };
+                float wv = (sinf(phase * 1.5f + (float)i * 1.05f) + 1.0f) * 0.5f;
+                float voice = (float)amp * 0.48f * weight[i];
+                float idle_ripple = (amp > 4) ? (wv * 10.0f * weight[i]) : (wv * 4.0f * weight[i]);
+                h = 10 + (int)(voice + idle_ripple);
+            }
+            if (h < 10) h = 10;
+            if (h > cur_h - 32) h = cur_h - 32;
+            if (h < 10) h = 10;
+            lv_obj_set_size(bar, 10, (lv_coord_t)h);
+            lv_obj_set_pos(bar, (lv_coord_t)(start_x + i * spacing), (lv_coord_t)((cur_h - h) / 2));
+        }
+    } else {
+        for (int i = 0; i < 5; i++) {
+            if (s_ai_bars[i]) lv_obj_add_flag(s_ai_bars[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    if (show_face && s_ai_eye_l && s_ai_eye_r && s_ai_mouth) {
+        lv_obj_clear_flag(s_ai_eye_l, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_ai_eye_r, LV_OBJ_FLAG_HIDDEN);
+
+        /* Natural autonomous blink every 2.8..4.6s */
+        float blink_mul = 1.0f;
+        if (st.state != BSP_AI_STATE_THINKING &&
+            st.emotion != BSP_AI_EMO_HAPPY && st.emotion != BSP_AI_EMO_LOVING) {
+            if (now >= s_ai_next_blink_ms) {
+                s_ai_blink_t0_ms = now;
+                s_ai_next_blink_ms = now + 2900U + ((now * 37U) % 1800U);
+            }
+            uint32_t bel = now - s_ai_blink_t0_ms;
+            if (bel < 130U) {
+                float bu = (float)bel / 130.0f;
+                float close = sinf(bu * 3.14159f);
+                blink_mul = 1.0f - 0.85f * close;
+            }
+        }
+
+        int ew_l = 14, eh_l = 22, ew_r = 14, eh_r = 22;
+        int dx = 0, dy = -6;
+        int gap = 22;
+
+        if (st.state == BSP_AI_STATE_THINKING) {
+            /* Curious asymmetric look-up glance */
+            ew_l = 15; eh_l = 11;
+            ew_r = 15; eh_r = 19;
+            dx = (int)(sinf(phase * 0.9f) * 8.0f) + 5;
+            dy = -10;
+        } else {
+            switch (st.emotion) {
+            case BSP_AI_EMO_HAPPY:
+            case BSP_AI_EMO_LOVING:
+                ew_l = ew_r = 22;
+                eh_l = eh_r = 10;
+                dy = -10 + (int)(sinf(phase * 2.2f) * 2.0f);
+                gap = 24;
+                break;
+            case BSP_AI_EMO_SURPRISED:
+                ew_l = ew_r = 20;
+                eh_l = eh_r = 20;
+                dy = -8;
+                gap = 24;
+                break;
+            case BSP_AI_EMO_THINKING:
+                ew_l = 15; eh_l = 11;
+                ew_r = 15; eh_r = 19;
+                dx = 6; dy = -9;
+                break;
+            case BSP_AI_EMO_SAD:
+                ew_l = ew_r = 18;
+                eh_l = eh_r = 12;
+                dy = -2;
+                break;
+            case BSP_AI_EMO_ANGRY:
+                ew_l = ew_r = 18;
+                eh_l = eh_r = 9;
+                dy = -6;
+                break;
+            default: /* NEUTRAL */
+                ew_l = ew_r = 14;
+                eh_l = eh_r = 22;
+                dy = -7;
+                break;
+            }
+        }
+
+        eh_l = (int)((float)eh_l * blink_mul);
+        eh_r = (int)((float)eh_r * blink_mul);
+        if (eh_l < 3) eh_l = 3;
+        if (eh_r < 3) eh_r = 3;
+
+        int fcx = cur_w / 2 + dx;
+        int fcy = cur_h / 2 + dy;
+        lv_obj_set_size(s_ai_eye_l, (lv_coord_t)ew_l, (lv_coord_t)eh_l);
+        lv_obj_set_pos(s_ai_eye_l, (lv_coord_t)(fcx - gap - ew_l / 2), (lv_coord_t)(fcy - eh_l / 2));
+        lv_obj_set_style_radius(s_ai_eye_l, (lv_coord_t)(eh_l < ew_l ? eh_l / 2 : ew_l / 2), 0);
+
+        lv_obj_set_size(s_ai_eye_r, (lv_coord_t)ew_r, (lv_coord_t)eh_r);
+        lv_obj_set_pos(s_ai_eye_r, (lv_coord_t)(fcx + gap - ew_r / 2), (lv_coord_t)(fcy - eh_r / 2));
+        lv_obj_set_style_radius(s_ai_eye_r, (lv_coord_t)(eh_r < ew_r ? eh_r / 2 : ew_r / 2), 0);
+
+        if (st.state == BSP_AI_STATE_SPEAKING) {
+            int mw = 14 + (amp * 22) / 100;
+            int mh = 5 + (amp * 15) / 100;
+            lv_obj_clear_flag(s_ai_mouth, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_size(s_ai_mouth, (lv_coord_t)mw, (lv_coord_t)mh);
+            lv_obj_set_pos(s_ai_mouth, (lv_coord_t)(cur_w / 2 - mw / 2), (lv_coord_t)(cur_h / 2 + 19 - mh / 2));
+            lv_obj_set_style_radius(s_ai_mouth, (lv_coord_t)(mh / 2), 0);
+        } else if (st.state == BSP_AI_STATE_READY) {
+            lv_obj_clear_flag(s_ai_mouth, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_size(s_ai_mouth, 16, 4);
+            lv_obj_set_pos(s_ai_mouth, (lv_coord_t)(cur_w / 2 - 8), (lv_coord_t)(cur_h / 2 + 18));
+            lv_obj_set_style_radius(s_ai_mouth, 2, 0);
+        } else {
+            lv_obj_add_flag(s_ai_mouth, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else {
+        if (s_ai_eye_l) lv_obj_add_flag(s_ai_eye_l, LV_OBJ_FLAG_HIDDEN);
+        if (s_ai_eye_r) lv_obj_add_flag(s_ai_eye_r, LV_OBJ_FLAG_HIDDEN);
+        if (s_ai_mouth) lv_obj_add_flag(s_ai_mouth, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void ai_anim_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    ai_anim_step();
+}
+
+static void tick_ai(void)
+{
+    /* Dedicated 40FPS s_ai_anim_timer drives all AI kinematics; keep fallback safe. */
+    if (!s_ai_anim_timer) ai_anim_step();
 }
 
 static void build_ai(lv_obj_t *parent)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
     s_ai_page_open = true;
+    s_ai_wake_src = s_ai_pending_wake;
+    s_ai_pending_wake = APP_UI_AI_WAKE_DEFAULT; /* Consume once */
+
     s_ai_last_state = (bsp_ai_state_t)(-1);
     s_ai_last_emo = BSP_AI_EMO_NEUTRAL;
     s_ai_last_text_seq = 0xFFFFFFFFU;
+    s_ai_wake_t0_ms = lv_tick_get();
+    s_ai_backdrop_done = false;
+    s_ai_smooth_amp = 0.0f;
+    s_ai_orb_w = 108.0f;
+    s_ai_orb_h = 108.0f;
+    s_ai_orb_r = 36.0f;
+    s_ai_rim_rot = (s_ai_wake_src == APP_UI_AI_WAKE_BOOT) ? AI_WAKE_BOOT_ANGLE_DEG : 270;
+    s_ai_rim_last_full = false;
+    s_ai_rim_last_w = 0;
+    s_ai_rim_last_opa = 0;
+    s_ai_rim_last_col = 0xFFFFFFFFU;
+    s_ai_next_blink_ms = s_ai_wake_t0_ms + 2400U;
+    s_ai_blink_t0_ms = 0;
 
-    /* Top state title */
+    /* Configure initial wake shockwave origin */
+    if (s_ai_wake_src == APP_UI_AI_WAKE_BOOT) {
+        s_ai_ripple_ox = AI_WAKE_BOOT_ORIGIN_X;
+        s_ai_ripple_oy = AI_WAKE_BOOT_ORIGIN_Y;
+        s_ai_ripple_max_sz = 280;
+    } else if (s_ai_wake_src == APP_UI_AI_WAKE_BACK_TAP) {
+        s_ai_ripple_ox = 233;
+        s_ai_ripple_oy = 233;
+        s_ai_ripple_max_sz = 456;
+    } else {
+        s_ai_ripple_ox = AI_WAKE_DEF_ORIGIN_X;
+        s_ai_ripple_oy = AI_WAKE_DEF_ORIGIN_Y;
+        s_ai_ripple_max_sz = 250;
+    }
+    s_ai_ripple_t0_ms = s_ai_wake_t0_ms;
+    s_ai_ripple_active = true;
+
+    /* 1. Opaque circular AMOLED backdrop iris (expands from wake origin -> zero alpha blend!) */
+    s_ai_iris = lv_obj_create(parent);
+    lv_obj_set_size(s_ai_iris, 32, 32);
+    lv_obj_set_pos(s_ai_iris, (lv_coord_t)(s_ai_ripple_ox - 16), (lv_coord_t)(s_ai_ripple_oy - 16));
+    lv_obj_set_style_radius(s_ai_iris, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_ai_iris, th->bg, 0);
+    lv_obj_set_style_bg_opa(s_ai_iris, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ai_iris, 0, 0);
+    lv_obj_set_style_shadow_width(s_ai_iris, 0, 0);
+    lv_obj_add_flag(s_ai_iris, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_ai_iris, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 2. Top state title */
     s_ai_state_lbl = lv_label_create(parent);
     lv_label_set_text(s_ai_state_lbl, "连接中…");
     lv_obj_set_width(s_ai_state_lbl, 240);
     lv_obj_set_style_text_font(s_ai_state_lbl, UI_FONT_CN_BODY, 0);
-    lv_obj_set_style_text_color(s_ai_state_lbl, th->pink, 0);
+    lv_obj_set_style_text_color(s_ai_state_lbl, th->accent, 0);
+    lv_obj_set_style_text_opa(s_ai_state_lbl, 0, 0);
     lv_obj_set_style_text_align(s_ai_state_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_ai_state_lbl, LV_ALIGN_TOP_MID, 0, 40);
+    lv_obj_align(s_ai_state_lbl, LV_ALIGN_TOP_MID, 0, 42);
     lv_obj_clear_flag(s_ai_state_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Centered concentric breathing halo */
+    /* 3. Concentric breathing halo behind orb */
     s_ai_halo = lv_obj_create(parent);
-    lv_obj_set_size(s_ai_halo, 192, 192);
-    lv_obj_align(s_ai_halo, LV_ALIGN_CENTER, 0, -34);
+    lv_obj_set_size(s_ai_halo, 152, 152);
+    lv_obj_set_pos(s_ai_halo, AI_ORB_CX - 76, AI_ORB_CY - 76);
     lv_obj_set_style_radius(s_ai_halo, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_ai_halo, th->pink, 0);
+    lv_obj_set_style_bg_color(s_ai_halo, th->accent, 0);
     lv_obj_set_style_bg_opa(s_ai_halo, LV_OPA_20, 0);
     lv_obj_set_style_border_width(s_ai_halo, 2, 0);
-    lv_obj_set_style_border_color(s_ai_halo, th->pink, 0);
+    lv_obj_set_style_border_color(s_ai_halo, th->accent, 0);
     lv_obj_set_style_border_opa(s_ai_halo, LV_OPA_50, 0);
     lv_obj_set_style_shadow_width(s_ai_halo, 0, 0);
+    lv_obj_add_flag(s_ai_halo, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(s_ai_halo, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Interactive glowing acoustic orb button (tap to listen / finish / barge-in / retry) */
+    /* 4. Interactive morphing Soft Orb (tap to listen / finish / barge-in / retry) */
     s_ai_orb = lv_btn_create(parent);
-    lv_obj_set_size(s_ai_orb, 132, 132);
-    lv_obj_align(s_ai_orb, LV_ALIGN_CENTER, 0, -34);
-    lv_obj_set_style_radius(s_ai_orb, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_ai_orb, th->pink, 0);
+    lv_obj_set_size(s_ai_orb, 108, 108);
+    lv_obj_set_pos(s_ai_orb, AI_ORB_CX - 54, AI_ORB_CY - 54);
+    lv_obj_set_style_radius(s_ai_orb, 36, 0);
+    lv_obj_set_style_bg_color(s_ai_orb, th->accent, 0);
     lv_obj_set_style_bg_opa(s_ai_orb, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_ai_orb, 0, 0);
     lv_obj_set_style_shadow_width(s_ai_orb, 0, 0);
     lv_obj_set_style_pad_all(s_ai_orb, 0, 0);
-    lv_obj_add_flag(s_ai_orb, LV_OBJ_FLAG_EVENT_BUBBLE);
-    orb_press_fx(s_ai_orb, 52);
+    lv_obj_add_flag(s_ai_orb, LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_HIDDEN);
+    orb_press_fx(s_ai_orb, 48);
     orb_no_tap(s_ai_orb);
     lv_obj_add_event_cb(s_ai_orb, on_ai_orb_clicked, LV_EVENT_CLICKED, NULL);
 
-    static const int heights[5] = { 16, 28, 40, 28, 16 };
+    /* 5 organic capsule droplets (LISTENING / CONNECTING / ERROR) */
     for (int i = 0; i < 5; i++) {
         lv_obj_t *bar = lv_obj_create(s_ai_orb);
-        lv_obj_set_size(bar, 9, heights[i]);
-        lv_obj_set_pos(bar, 24 + i * 19, 66 - heights[i] / 2);
+        lv_obj_set_size(bar, 10, 10);
         lv_obj_set_style_radius(bar, 5, 0);
-        lv_obj_set_style_bg_color(bar, th->on_pink, 0);
+        lv_obj_set_style_bg_color(bar, th->on_accent, 0);
         lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
         s_ai_bars[i] = bar;
     }
 
-    /* Hidden 6-digit activation code label inside orb (shown only if server requires binding) */
+    /* Minimalist Soft Orb geometric face (READY / THINKING / SPEAKING + 7 emotions) */
+    s_ai_eye_l = lv_obj_create(s_ai_orb);
+    lv_obj_set_size(s_ai_eye_l, 14, 22);
+    lv_obj_set_style_radius(s_ai_eye_l, 7, 0);
+    lv_obj_set_style_bg_color(s_ai_eye_l, th->on_pink, 0);
+    lv_obj_set_style_bg_opa(s_ai_eye_l, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ai_eye_l, 0, 0);
+    lv_obj_add_flag(s_ai_eye_l, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_ai_eye_l, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    s_ai_eye_r = lv_obj_create(s_ai_orb);
+    lv_obj_set_size(s_ai_eye_r, 14, 22);
+    lv_obj_set_style_radius(s_ai_eye_r, 7, 0);
+    lv_obj_set_style_bg_color(s_ai_eye_r, th->on_pink, 0);
+    lv_obj_set_style_bg_opa(s_ai_eye_r, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ai_eye_r, 0, 0);
+    lv_obj_add_flag(s_ai_eye_r, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_ai_eye_r, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    s_ai_mouth = lv_obj_create(s_ai_orb);
+    lv_obj_set_size(s_ai_mouth, 16, 4);
+    lv_obj_set_style_radius(s_ai_mouth, 2, 0);
+    lv_obj_set_style_bg_color(s_ai_mouth, th->on_pink, 0);
+    lv_obj_set_style_bg_opa(s_ai_mouth, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ai_mouth, 0, 0);
+    lv_obj_add_flag(s_ai_mouth, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_ai_mouth, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Hidden 6-digit activation code label inside orb */
     s_ai_code_lbl = lv_label_create(s_ai_orb);
     lv_label_set_text(s_ai_code_lbl, "");
     lv_obj_set_style_text_font(s_ai_code_lbl, UI_FONT_AUX, 0);
-    lv_obj_set_style_text_color(s_ai_code_lbl, th->on_pink, 0);
+    lv_obj_set_style_text_color(s_ai_code_lbl, th->on_yellow, 0);
     lv_obj_center(s_ai_code_lbl);
     lv_obj_add_flag(s_ai_code_lbl, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(s_ai_code_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Live 2-line Chinese subtitle area (full GB2312 tactorb_cn24) */
+    /* 5. Live Chinese subtitle area (3 lines spacious when hint auto-hides) */
     s_ai_notice_lbl = lv_label_create(parent);
     lv_label_set_text(s_ai_notice_lbl, "正在连接小智…");
-    lv_obj_set_size(s_ai_notice_lbl, 332, 66);
+    lv_obj_set_size(s_ai_notice_lbl, 336, 94);
     lv_label_set_long_mode(s_ai_notice_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(s_ai_notice_lbl, UI_FONT_CN_BODY, 0);
     lv_obj_set_style_text_color(s_ai_notice_lbl, th->label, 0);
+    lv_obj_set_style_text_opa(s_ai_notice_lbl, 0, 0);
     lv_obj_set_style_text_align(s_ai_notice_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(s_ai_notice_lbl, 6, 0);
-    lv_obj_align(s_ai_notice_lbl, LV_ALIGN_TOP_MID, 0, 314);
+    lv_obj_align(s_ai_notice_lbl, LV_ALIGN_TOP_MID, 0, 310);
     lv_obj_clear_flag(s_ai_notice_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *hint = lv_label_create(parent);
-    lv_label_set_text(hint, "轻点光球说话或打断 · 下滑退出");
-    lv_obj_set_style_text_font(hint, UI_FONT_CN_CAPTION, 0);
-    lv_obj_set_style_text_color(hint, th->muted, 0);
-    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 392);
-    lv_obj_clear_flag(hint, LV_OBJ_FLAG_CLICKABLE);
+    s_ai_hint_lbl = lv_label_create(parent);
+    lv_label_set_text(s_ai_hint_lbl, "轻点光球或双击背部 · 下滑退出");
+    lv_obj_set_style_text_font(s_ai_hint_lbl, UI_FONT_CN_CAPTION, 0);
+    lv_obj_set_style_text_color(s_ai_hint_lbl, th->muted, 0);
+    lv_obj_set_style_text_opa(s_ai_hint_lbl, 0, 0);
+    lv_obj_align(s_ai_hint_lbl, LV_ALIGN_TOP_MID, 0, 396);
+    lv_obj_clear_flag(s_ai_hint_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 6. Dual edge-hugging Siri bezel arcs (CW & CCW racing arms + live state bezel) */
+    s_ai_rim_cw  = ai_create_rim_arc(parent, th->accent);
+    s_ai_rim_ccw = ai_create_rim_arc(parent, th->blue);
+
+    /* 7. Two staggered border-only shockwave ripples on top */
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *r = lv_obj_create(parent);
+        lv_obj_set_size(r, 24, 24);
+        lv_obj_set_pos(r, (lv_coord_t)(s_ai_ripple_ox - 12), (lv_coord_t)(s_ai_ripple_oy - 12));
+        lv_obj_set_style_radius(r, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(r, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(r, 5, 0);
+        lv_obj_set_style_border_color(r, i == 0 ? th->accent : th->pink, 0);
+        lv_obj_set_style_border_opa(r, 240, 0);
+        lv_obj_set_style_shadow_width(r, 0, 0);
+        lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        s_ai_ripple[i] = r;
+    }
 
     bsp_ai_enter();
-    tick_ai();
+    s_ai_anim_timer = lv_timer_create(ai_anim_timer_cb, AI_ANIM_PERIOD_MS, NULL);
+    ai_anim_step();
 }
 
 /* ================= SETTINGS (V6 chord-constrained layout) ================= */
@@ -1763,6 +2438,12 @@ static void tick_haptic_detail(void)
     if (strcmp(lv_label_get_text(s_haptic_detail), buf)) lv_label_set_text(s_haptic_detail, buf);
 }
 
+static void on_settings_aura_demo_clicked(lv_event_t *e)
+{
+    (void)e;
+    app_ui_start_aura_demo();
+}
+
 static void build_settings(lv_obj_t *parent)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
@@ -1778,7 +2459,12 @@ static void build_settings(lv_obj_t *parent)
     tick_haptic_detail();
     lv_obj_add_event_cb(hap, on_settings_haptics_clicked, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *about = tile_btn_create(parent, 113, 358, 240, 64,
+    /* Balanced twin bottom pills within 466px chord (x=103..363 at y=358..418) */
+    lv_obj_t *aura = tile_btn_create(parent, 105, 358, 124, 60,
+                                     th->accent, th->on_accent, "光晕预览", NULL, NULL, NULL);
+    lv_obj_add_event_cb(aura, on_settings_aura_demo_clicked, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *about = tile_btn_create(parent, 237, 358, 124, 60,
                                       th->surface, th->muted, "关于设备", NULL, NULL, NULL);
     lv_obj_add_event_cb(about, on_settings_about_clicked, LV_EVENT_CLICKED, NULL);
 }
@@ -3278,11 +3964,29 @@ void app_ui_pages_cleanup_subpage(void)
     s_dock_arc = NULL;
     s_dock_eye_l = NULL;
     s_dock_eye_r = NULL;
+    if (s_ai_anim_timer) {
+        lv_timer_del(s_ai_anim_timer);
+        s_ai_anim_timer = NULL;
+    }
+    if (s_ai_notice_lbl) {
+        lv_anim_del(s_ai_notice_lbl, NULL);
+    }
+    s_ai_iris = NULL;
+    s_ai_rim_cw = NULL;
+    s_ai_rim_ccw = NULL;
+    s_ai_ripple[0] = NULL;
+    s_ai_ripple[1] = NULL;
+    s_ai_ripple_active = false;
+    s_ai_backdrop_done = false;
     s_ai_state_lbl = NULL;
     s_ai_notice_lbl = NULL;
+    s_ai_hint_lbl = NULL;
     s_ai_code_lbl = NULL;
     s_ai_halo = NULL;
     s_ai_orb = NULL;
+    s_ai_eye_l = NULL;
+    s_ai_eye_r = NULL;
+    s_ai_mouth = NULL;
     for (int i = 0; i < 5; i++) s_ai_bars[i] = NULL;
     if (s_dial_timer) {
         lv_timer_del(s_dial_timer);

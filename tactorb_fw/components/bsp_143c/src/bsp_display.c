@@ -2,6 +2,7 @@
 #include "bsp_pins.h"
 #include "bsp_touch.h"
 
+#include <math.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -34,6 +35,7 @@ static lv_disp_draw_buf_t s_draw_buf;
 static lv_disp_drv_t s_disp_drv;
 static lv_disp_t *s_lv_disp = NULL;
 static bool s_touch_registered = false;
+static bsp_display_post_blend_cb_t s_post_blend_cb = NULL;
 static SemaphoreHandle_t s_lvgl_mutex = NULL;
 static esp_timer_handle_t s_lvgl_tick_timer = NULL;
 
@@ -128,6 +130,12 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
                             (uint8_t)(x2 >> 8), (uint8_t)(x2 & 0xFF) };
     uint8_t row_data[4] = { (uint8_t)(y1 >> 8), (uint8_t)(y1 & 0xFF),
                             (uint8_t)(y2 >> 8), (uint8_t)(y2 & 0xFF) };
+
+    /* Run post-render compositor on the newly rendered ping-pong buffer FIRST so
+     * CPU blending overlaps in parallel with the previous band's QSPI DMA transfer! */
+    if (s_post_blend_cb) {
+        s_post_blend_cb(area, color_map);
+    }
 
     /* Reap previous DMA transfer (already done via ISR) and set window atomically */
     co5300_write_cmd(0x2A, col_data, 4);
@@ -373,4 +381,111 @@ void bsp_display_get_stats(bsp_display_stats_t *stats)
 lv_disp_t *bsp_display_get_lv_disp(void)
 {
     return s_lv_disp;
+}
+
+void bsp_display_set_post_blend_cb(bsp_display_post_blend_cb_t cb)
+{
+    s_post_blend_cb = cb;
+}
+
+static void stream_push_chunk(int y1, int y2, int x1, int x2,
+                              bsp_display_band_fill_cb_t fill_cb,
+                              lv_color_t *bufs[2], int *b_idx)
+{
+    x1 &= ~1;
+    x2 |= 1;
+    if (x1 < 0) x1 = 0;
+    if (x2 >= BSP_LCD_H_RES) x2 = BSP_LCD_H_RES - 1;
+    if (x1 > x2) return;
+
+    lv_color_t *buf = bufs[*b_idx];
+    /* Fill next ping-pong SRAM buffer IN PARALLEL while previous chunk's QSPI DMA runs! */
+    fill_cb(y1, y2, x1, x2, buf);
+
+    uint16_t cx1 = (uint16_t)(x1 + BSP_LCD_X_GAP);
+    uint16_t cx2 = (uint16_t)(x2 + BSP_LCD_X_GAP);
+    uint16_t cy1 = (uint16_t)(y1 + BSP_LCD_Y_GAP);
+    uint16_t cy2 = (uint16_t)(y2 + BSP_LCD_Y_GAP);
+    uint8_t col_data[4] = { (uint8_t)(cx1 >> 8), (uint8_t)(cx1 & 0xFF),
+                            (uint8_t)(cx2 >> 8), (uint8_t)(cx2 & 0xFF) };
+    uint8_t row_data[4] = { (uint8_t)(cy1 >> 8), (uint8_t)(cy1 & 0xFF),
+                            (uint8_t)(cy2 >> 8), (uint8_t)(cy2 & 0xFF) };
+
+    co5300_write_cmd(0x2A, col_data, 4);
+    co5300_write_cmd(0x2B, row_data, 4);
+
+    size_t pixel_count = (size_t)(x2 - x1 + 1) * (size_t)(y2 - y1 + 1);
+    memset(&s_color_trans, 0, sizeof(s_color_trans));
+    s_color_trans.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_MODE_QIO;
+    s_color_trans.command_bits = 8;
+    s_color_trans.address_bits = 24;
+    s_color_trans.base.cmd = CO5300_OPCODE_WRITE_COLOR;
+    s_color_trans.base.addr = ((uint32_t)0x2C) << 8;
+    s_color_trans.base.length = pixel_count * sizeof(lv_color_t) * 8;
+    s_color_trans.base.tx_buffer = buf;
+    s_color_trans.base.user = NULL; /* Direct stream: do not notify LVGL flush_ready */
+
+    if (spi_device_queue_trans(s_spi_dev, &s_color_trans.base, pdMS_TO_TICKS(200)) == ESP_OK) {
+        s_color_inflight = true;
+    }
+    *b_idx ^= 1;
+}
+
+void bsp_display_stream_frame(bsp_display_band_fill_cb_t fill_cb, bool full_circle, int margin_px)
+{
+    if (!fill_cb || !s_spi_dev || !s_draw_buf.buf1 || !s_draw_buf.buf2) return;
+
+    int64_t t_start = esp_timer_get_time();
+    lv_color_t *bufs[2] = { (lv_color_t *)s_draw_buf.buf1, (lv_color_t *)s_draw_buf.buf2 };
+    int b_idx = 0;
+
+    /* Ensure any in-flight LVGL DMA completes cleanly before sharing the ping-pong buffers */
+    co5300_wait_color_done();
+
+    const int r_pad = 234;
+    const int r2_pad = r_pad * r_pad;
+
+    for (int y1 = 0; y1 < BSP_LCD_V_RES; y1 += DISP_BUF_LINES) {
+        int y2 = y1 + DISP_BUF_LINES - 1;
+        if (y2 >= BSP_LCD_V_RES) y2 = BSP_LCD_V_RES - 1;
+
+        /* Exact circle chord span [cx1..cx2] for this 32-line band (skips dead corners!) */
+        int dy_min = 0;
+        if (y2 < 233) dy_min = 233 - y2;
+        else if (y1 > 233) dy_min = y1 - 233;
+        int rem = r2_pad - dy_min * dy_min;
+        if (rem <= 0) continue;
+        int hw = (int)ceilf(sqrtf((float)rem)) + 1;
+        int cx1 = (233 - hw) & ~1;
+        int cx2 = (233 + hw) | 1;
+        if (cx1 < 0) cx1 = 0;
+        if (cx2 >= BSP_LCD_H_RES) cx2 = BSP_LCD_H_RES - 1;
+
+        if (!full_circle && margin_px > 0 &&
+            y1 >= margin_px && y2 < (BSP_LCD_V_RES - margin_px)) {
+            /* Middle steady-state bands: stream ONLY left & right bezel arcs, skip center digits */
+            int lx2 = (margin_px - 1) | 1;
+            int rx1 = (BSP_LCD_H_RES - margin_px) & ~1;
+            if (cx1 <= lx2) stream_push_chunk(y1, y2, cx1, lx2, fill_cb, bufs, &b_idx);
+            if (rx1 <= cx2) stream_push_chunk(y1, y2, rx1, cx2, fill_cb, bufs, &b_idx);
+        } else {
+            stream_push_chunk(y1, y2, cx1, cx2, fill_cb, bufs, &b_idx);
+        }
+    }
+
+    co5300_wait_color_done();
+
+    int64_t now = esp_timer_get_time();
+    uint32_t dt = (uint32_t)(now - t_start);
+    s_last_frame_us = dt;
+    if (dt > s_max_frame_us) s_max_frame_us = dt;
+    s_total_frames++;
+    s_fps_counter++;
+    if (s_fps_window_start_us == 0) {
+        s_fps_window_start_us = now;
+    } else if (now - s_fps_window_start_us >= 1000000LL) {
+        s_fps_value = (uint32_t)((s_fps_counter * 1000000ULL) / (uint64_t)(now - s_fps_window_start_us));
+        s_fps_counter = 0;
+        s_fps_window_start_us = now;
+    }
 }

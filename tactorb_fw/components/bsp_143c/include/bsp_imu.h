@@ -37,6 +37,8 @@ typedef struct {
     bool shaking;
     bool stationary;
     uint32_t sample_count;
+    uint32_t double_tap_seq; /* Monotonic counter incremented on Z-axis back double-tap */
+    uint8_t last_tap_src;    /* Raw LSM6DSV16X TAP_SRC (0x46) for tuning/diagnostics */
 } bsp_imu_data_t;
 
 esp_err_t bsp_imu_init(void);

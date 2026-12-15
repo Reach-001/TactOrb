@@ -155,6 +155,15 @@ esp_err_t esp_xiaozhi_chat_keystore_set_string(esp_xiaozhi_chat_keystore_t *xiao
     ESP_RETURN_ON_FALSE(keystore_is_initialized(xiaozhi_chat_keystore), ESP_ERR_INVALID_STATE, TAG, "Keystore not initialized");
     ESP_RETURN_ON_FALSE(xiaozhi_chat_keystore->read_write, ESP_ERR_NOT_ALLOWED, TAG, "Namespace is not open for writing");
 
+    /* Skip redundant SPI-Flash NVS write if identical value is already persisted
+     * (prevents SPI-Flash cache-disable stalls on Core 1 LVGL during AI wake!). */
+    char cur_val[256];
+    size_t cur_len = sizeof(cur_val);
+    if (get_nvs_ops()->nvs_get_str(xiaozhi_chat_keystore->nvs_handle, key, cur_val, &cur_len) == ESP_OK &&
+        strcmp(cur_val, value) == 0) {
+        return ESP_OK;
+    }
+
     esp_err_t ret = get_nvs_ops()->nvs_set_str(xiaozhi_chat_keystore->nvs_handle, key, value);
     if (!ret) {
         xiaozhi_chat_keystore->dirty = true;
@@ -186,6 +195,12 @@ esp_err_t esp_xiaozhi_chat_keystore_set_int(esp_xiaozhi_chat_keystore_t *xiaozhi
     ESP_RETURN_ON_FALSE(key, ESP_ERR_INVALID_ARG, TAG, "Invalid key");
     ESP_RETURN_ON_FALSE(keystore_is_initialized(xiaozhi_chat_keystore), ESP_ERR_INVALID_STATE, TAG, "Keystore not initialized");
     ESP_RETURN_ON_FALSE(xiaozhi_chat_keystore->read_write, ESP_ERR_NOT_ALLOWED, TAG, "Namespace is not open for writing");
+
+    int32_t cur_i32 = 0;
+    if (get_nvs_ops()->nvs_get_i32(xiaozhi_chat_keystore->nvs_handle, key, &cur_i32) == ESP_OK &&
+        cur_i32 == value) {
+        return ESP_OK;
+    }
 
     esp_err_t ret = get_nvs_ops()->nvs_set_i32(xiaozhi_chat_keystore->nvs_handle, key, value);
     if (!ret) {
@@ -230,6 +245,9 @@ esp_err_t esp_xiaozhi_chat_keystore_commit(esp_xiaozhi_chat_keystore_t *xiaozhi_
     ESP_RETURN_ON_FALSE(keystore_is_initialized(xiaozhi_chat_keystore), ESP_ERR_INVALID_STATE, TAG, "Keystore not initialized");
     ESP_RETURN_ON_FALSE(xiaozhi_chat_keystore->read_write, ESP_ERR_NOT_ALLOWED, TAG, "Namespace is not open for writing");
 
+    if (!xiaozhi_chat_keystore->dirty) {
+        return ESP_OK;
+    }
     esp_err_t ret = get_nvs_ops()->nvs_commit(xiaozhi_chat_keystore->nvs_handle);
     if (!ret) {
         xiaozhi_chat_keystore->dirty = false;

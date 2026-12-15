@@ -4131,7 +4131,7 @@ static bool build_toy(lv_obj_t *parent, const char *name)
         lv_obj_t *title = lv_label_create(parent);
         lv_label_set_text(title, "TactOrb");
         lv_obj_set_width(title, 300);
-        lv_obj_set_pos(title, 83, 122);
+        lv_obj_set_pos(title, 83, 114);
         lv_obj_set_style_text_font(title, UI_FONT_TITLE, 0);
         lv_obj_set_style_text_color(title, th->label, 0);
         lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
@@ -4139,19 +4139,27 @@ static bool build_toy(lv_obj_t *parent, const char *name)
         lv_obj_t *sub = lv_label_create(parent);
         lv_label_set_text(sub, "1.43C AMOLED · Taptic OS");
         lv_obj_set_width(sub, 340);
-        lv_obj_set_pos(sub, 63, 166);
+        lv_obj_set_pos(sub, 63, 156);
         lv_obj_set_style_text_font(sub, UI_FONT_CN_CAPTION, 0);
         lv_obj_set_style_text_color(sub, th->muted, 0);
         lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, 0);
 
-        lv_obj_t *ver = tile_btn_create(parent, 103, 224, 260, 68,
+        lv_obj_t *author = lv_label_create(parent);
+        lv_label_set_text(author, "作者：Reach");
+        lv_obj_set_width(author, 300);
+        lv_obj_set_pos(author, 83, 186);
+        lv_obj_set_style_text_font(author, UI_FONT_CN_CAPTION, 0);
+        lv_obj_set_style_text_color(author, th->accent, 0);
+        lv_obj_set_style_text_align(author, LV_TEXT_ALIGN_CENTER, 0);
+
+        lv_obj_t *ver = tile_btn_create(parent, 103, 228, 260, 64,
                                         th->surface, th->label, "版本 1.0.0", NULL, NULL, NULL);
         lv_obj_add_event_cb(ver, on_about_ver_clicked, LV_EVENT_CLICKED, NULL);
 
         s_about_hint = lv_label_create(parent);
         lv_label_set_text(s_about_hint, "ESP32-S3 · 9R LRA · NFC");
         lv_obj_set_width(s_about_hint, 340);
-        lv_obj_set_pos(s_about_hint, 63, 320);
+        lv_obj_set_pos(s_about_hint, 63, 316);
         lv_obj_set_style_text_font(s_about_hint, UI_FONT_CN_CAPTION, 0);
         lv_obj_set_style_text_color(s_about_hint, th->muted, 0);
         lv_obj_set_style_text_align(s_about_hint, LV_TEXT_ALIGN_CENTER, 0);

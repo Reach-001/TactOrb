@@ -95,7 +95,6 @@ static uint32_t  s_bg_snap_sz = 0;
 static lv_img_dsc_t s_bg_dsc  = {0};
 static bool      s_bg_valid   = false;
 static bool      s_bg_dirty   = false;
-static uint32_t  s_bg_last_cap_ms = 0;
 
 /* ---- Runtime Configuration & State Machine ---- */
 static bool s_inited = false;
@@ -282,7 +281,6 @@ static void capture_bg_snapshot(void)
                                 &s_bg_dsc, s_bg_snap, s_bg_snap_sz) == LV_RES_OK) {
         s_bg_valid = true;
         s_bg_dirty = false;
-        s_bg_last_cap_ms = lv_tick_get();
     }
 }
 
@@ -372,10 +370,8 @@ void app_ui_aura_set_pill(const char *status_txt, const char *subtitle_txt,
 
     s_pill_tap_cb = on_tap;
     bool newly_created = false;
-    bool changed = false;
     if (!s_pill_box) {
         newly_created = true;
-        changed = true;
         /* Minimalist floating caption on lv_scr_act() so snapshot captures it on HOME,
          * and kept foregrounded over sub-pages during live AI app automation. */
         s_pill_box = lv_obj_create(lv_scr_act());
@@ -400,15 +396,10 @@ void app_ui_aura_set_pill(const char *status_txt, const char *subtitle_txt,
     if (s_pill_title && (newly_created || strcmp(s_pill_last_title, t_str) != 0)) {
         snprintf(s_pill_last_title, sizeof(s_pill_last_title), "%s", t_str);
         lv_label_set_text(s_pill_title, s_pill_last_title);
-        changed = true;
     }
     if (s_pill_sub && (newly_created || strcmp(s_pill_last_sub, s_str) != 0)) {
         snprintf(s_pill_last_sub, sizeof(s_pill_last_sub), "%s", s_str);
         lv_label_set_text(s_pill_sub, s_pill_last_sub);
-        changed = true;
-    }
-    if (changed) {
-        s_bg_dirty = true;
     }
 }
 
@@ -427,6 +418,21 @@ void app_ui_aura_invalidate_bg(void)
 }
 
 static void aura_flush_blend_cb(const lv_area_t *area, lv_color_t *color_map);
+
+/* Only LVGL supplies clean pixels. The DMA stream must bypass this cache write
+ * so refraction and glow never accumulate in the next frame's background. */
+static void aura_lvgl_flush_cb(const lv_area_t *area, lv_color_t *color_map)
+{
+    if (s_bg_valid && !s_live_passthrough && s_bg_snap && s_state != AURA_IDLE) {
+        const size_t width = area->x2 - area->x1 + 1;
+        lv_color_t *dst = (lv_color_t *)s_bg_snap;
+        for (int y = area->y1; y <= area->y2; ++y) {
+            memcpy(dst + y * AURA_SCREEN_SZ + area->x1,
+                   color_map + (y - area->y1) * width, width * sizeof(*dst));
+        }
+    }
+    aura_flush_blend_cb(area, color_map);
+}
 static void invalidate_edge_strips(void);
 
 void app_ui_aura_set_live_passthrough(bool enable)
@@ -446,7 +452,7 @@ void app_ui_aura_set_live_passthrough(bool enable)
             s_phase_t0_ms = lv_tick_get();
         }
         if (!s_flush_attached) {
-            bsp_display_set_post_blend_cb(aura_flush_blend_cb);
+            bsp_display_set_post_blend_cb(aura_lvgl_flush_cb);
             s_flush_attached = true;
         }
         pill_apply_layout();
@@ -529,37 +535,28 @@ static void IRAM_ATTR aura_flush_blend_cb(const lv_area_t *area, lv_color_t *col
                 continue;
             }
 
-            /* Vertically interpolate left & right cell edges ONCE per 8-pixel span */
-            const int rl = (int)(((c00 >> 16) & 0xFFU) * wy0 + ((c01 >> 16) & 0xFFU) * wy1) >> AURA_GRID_SHIFT;
-            const int gl = (int)(((c00 >>  8) & 0xFFU) * wy0 + ((c01 >>  8) & 0xFFU) * wy1) >> AURA_GRID_SHIFT;
-            const int bl = (int)(((c00      ) & 0xFFU) * wy0 + ((c01      ) & 0xFFU) * wy1) >> AURA_GRID_SHIFT;
-            const int al = (int)(((c00 >> 24)        ) * wy0 + ((c01 >> 24)        ) * wy1) >> AURA_GRID_SHIFT;
-
-            const int rr = (int)(((c10 >> 16) & 0xFFU) * wy0 + ((c11 >> 16) & 0xFFU) * wy1) >> AURA_GRID_SHIFT;
-            const int gr = (int)(((c10 >>  8) & 0xFFU) * wy0 + ((c11 >>  8) & 0xFFU) * wy1) >> AURA_GRID_SHIFT;
-            const int br = (int)(((c10      ) & 0xFFU) * wy0 + ((c11      ) & 0xFFU) * wy1) >> AURA_GRID_SHIFT;
-            const int ar = (int)(((c10 >> 24)        ) * wy0 + ((c11 >> 24)        ) * wy1) >> AURA_GRID_SHIFT;
-
-            const int dr = rr - rl;
-            const int dg = gr - gl;
-            const int db = br - bl;
-            const int da = ar - al;
-
+            /* Two independent 16-bit lanes per word. Each weighted sum fits
+             * in 11 bits, so the red/blue and alpha/green pairs stay exact. */
+            const uint32_t mask = 0x00ff00ffU;
+            const uint32_t rb_l = (((c00 & mask) * wy0 + (c01 & mask) * wy1) >> AURA_GRID_SHIFT) & mask;
+            const uint32_t rb_r = (((c10 & mask) * wy0 + (c11 & mask) * wy1) >> AURA_GRID_SHIFT) & mask;
+            const uint32_t ag_l = ((((c00 >> 8) & mask) * wy0 + ((c01 >> 8) & mask) * wy1) >> AURA_GRID_SHIFT) & mask;
+            const uint32_t ag_r = ((((c10 >> 8) & mask) * wy0 + ((c11 >> 8) & mask) * wy1) >> AURA_GRID_SHIFT) & mask;
+            const uint32_t drb = rb_r - rb_l;
+            const uint32_t dag = ag_r - ag_l;
             const int x_off = x & (AURA_GRID_STEP - 1);
-            int rq = (rl << AURA_GRID_SHIFT) + dr * x_off;
-            int gq = (gl << AURA_GRID_SHIFT) + dg * x_off;
-            int bq = (bl << AURA_GRID_SHIFT) + db * x_off;
-            int aq = (al << AURA_GRID_SHIFT) + da * x_off;
-
-            const bool has_core = ((al | ar) > 2);
+            uint32_t rbq = (rb_l << AURA_GRID_SHIFT) + drb * x_off;
+            uint32_t agq = (ag_l << AURA_GRID_SHIFT) + dag * x_off;
+            const bool has_core = ((ag_l | ag_r) >> 16) > 2;
             lv_color_t *px = &row_px[x - x1];
             if (!has_core) {
                 /* Ultra-fast inner smoky bloom span: ZERO core/radius checks, ZERO unpack on pure black! */
                 for (; x <= cell_end; x++, px++) {
-                    uint32_t lr = (uint32_t)(rq >> AURA_GRID_SHIFT);
-                    uint32_t lg = (uint32_t)(gq >> AURA_GRID_SHIFT);
-                    uint32_t lb = (uint32_t)(bq >> AURA_GRID_SHIFT);
-                    rq += dr; gq += dg; bq += db;
+                    uint32_t lr = rbq >> (16 + AURA_GRID_SHIFT);
+                    uint32_t lg = (agq >> AURA_GRID_SHIFT) & 0xffU;
+                    uint32_t lb = (rbq >> AURA_GRID_SHIFT) & 0xffU;
+                    rbq += drb;
+                    agq += dag;
 
                     if ((lr | lg | lb) == 0U) continue;
                     uint16_t cur = px->full;
@@ -585,11 +582,12 @@ static void IRAM_ATTR aura_flush_blend_cb(const lv_area_t *area, lv_color_t *col
                 const uint32_t core_cb = s_ang_b[th_cell];
 
                 for (; x <= cell_end; x++, px++) {
-                    uint32_t lr = (uint32_t)(rq >> AURA_GRID_SHIFT);
-                    uint32_t lg = (uint32_t)(gq >> AURA_GRID_SHIFT);
-                    uint32_t lb = (uint32_t)(bq >> AURA_GRID_SHIFT);
-                    const uint32_t ca = (uint32_t)(aq >> AURA_GRID_SHIFT);
-                    rq += dr; gq += dg; bq += db; aq += da;
+                    uint32_t lr = rbq >> (16 + AURA_GRID_SHIFT);
+                    uint32_t lg = (agq >> AURA_GRID_SHIFT) & 0xffU;
+                    uint32_t lb = (rbq >> AURA_GRID_SHIFT) & 0xffU;
+                    const uint32_t ca = agq >> (16 + AURA_GRID_SHIFT);
+                    rbq += drb;
+                    agq += dag;
 
                     /* Native 1-pixel frosted-white curved-glass rim core (2..3px) */
                     if (ca > 2U) {
@@ -1203,11 +1201,9 @@ static void aura_step_frame(uint32_t now)
     /* 7. Direct Ping-Pong QSPI DMA Stream on static HOME; Live LVGL flush compositing on sub-pages */
     if (s_bg_valid && !s_live_passthrough) {
         bool refresh_now = false;
-        if (!wake_sweeping && s_state != AURA_DISMISS) {
-            if (s_bg_dirty || (uint32_t)(now - s_bg_last_cap_ms) >= 2000U) {
-                capture_bg_snapshot();
-                refresh_now = true;
-            }
+        if (s_bg_dirty && !wake_sweeping && s_state != AURA_DISMISS) {
+            capture_bg_snapshot();
+            refresh_now = true;
         }
         bool full_circle = wake_sweeping || s_need_full_clear_once || full_screen_dirty || refresh_now;
         s_need_full_clear_once = false;
@@ -1344,7 +1340,7 @@ static void start_wake_at(int16_t ox, int16_t oy, bool is_center, bool demo_only
     bsp_haptic_play_async(HAP_SELECTION);
 
     if (!s_flush_attached) {
-        bsp_display_set_post_blend_cb(aura_flush_blend_cb);
+        bsp_display_set_post_blend_cb(aura_lvgl_flush_cb);
         s_flush_attached = true;
     }
     if (s_aura_timer) lv_timer_resume(s_aura_timer);

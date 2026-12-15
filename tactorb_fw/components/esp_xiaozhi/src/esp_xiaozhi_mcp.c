@@ -69,9 +69,40 @@ static esp_err_t product_mcp_process_message(esp_mcp_mgr_handle_t mgr_handle,
     ESP_RETURN_ON_FALSE(mcp_item, ESP_ERR_INVALID_ARG, TAG, "Invalid MCP item or handle mismatch");
 
     if (s_observer) s_observer(payload, payload_len);
+
+    /* Concise MCP call tracing (never log initialize capabilities which may hold vision tokens) */
+    bool is_tools_list = false;
+    bool is_initialize = false;
+    cJSON *req_dbg = cJSON_ParseWithLength(payload, payload_len);
+    if (req_dbg) {
+        cJSON *m = cJSON_GetObjectItem(req_dbg, "method");
+        if (cJSON_IsString(m) && m->valuestring) {
+            if (!strcmp(m->valuestring, "tools/call")) {
+                cJSON *pr = cJSON_GetObjectItem(req_dbg, "params");
+                cJSON *nm = pr ? cJSON_GetObjectItem(pr, "name") : NULL;
+                cJSON *ar = pr ? cJSON_GetObjectItem(pr, "arguments") : NULL;
+                char *ar_str = ar ? cJSON_PrintUnformatted(ar) : NULL;
+                ESP_LOGI(TAG, "MCP tools/call: name=%s args=%s",
+                         (nm && cJSON_IsString(nm)) ? nm->valuestring : "?",
+                         ar_str ? ar_str : "{}");
+                if (ar_str) cJSON_free(ar_str);
+            } else if (!strcmp(m->valuestring, "tools/list")) {
+                is_tools_list = true;
+            } else if (!strcmp(m->valuestring, "initialize")) {
+                is_initialize = true;
+            }
+        }
+        cJSON_Delete(req_dbg);
+    }
+
     uint8_t *outbuf = NULL;
     uint16_t outlen = 0;
     esp_err_t ret = esp_mcp_mgr_req_handle(mgr_handle, ep_name, (const uint8_t *)payload, payload_len, &outbuf, &outlen);
+    if (is_initialize) {
+        ESP_LOGI(TAG, "MCP initialize reply: ret=%s outlen=%u bytes", esp_err_to_name(ret), (unsigned)outlen);
+    } else if (is_tools_list) {
+        ESP_LOGI(TAG, "MCP tools/list reply: ret=%s outlen=%u bytes", esp_err_to_name(ret), (unsigned)outlen);
+    }
     if (ret == ESP_OK && outbuf && outlen > 0 && atomic_load(&mcp_item->accepting)) {
         cJSON *response_root = cJSON_CreateObject();
         if (session_id) {
@@ -83,7 +114,11 @@ static esp_err_t product_mcp_process_message(esp_mcp_mgr_handle_t mgr_handle,
             cJSON_AddItemToObject(response_root, "payload", response_payload);
             char *json_str = cJSON_PrintUnformatted(response_root);
             if (json_str) {
-                esp_xiaozhi_transport_send_text(mcp_item->transport_handle, json_str);
+                esp_err_t send_ret = esp_xiaozhi_transport_send_text(mcp_item->transport_handle, json_str);
+                if (send_ret != ESP_OK) {
+                    ESP_LOGE(TAG, "MCP send_text failed (%s, len=%u)",
+                             esp_err_to_name(send_ret), (unsigned)strlen(json_str));
+                }
                 cJSON_free(json_str);
             } else {
                 ESP_LOGE(TAG, "Failed to print MCP response");
@@ -93,7 +128,10 @@ static esp_err_t product_mcp_process_message(esp_mcp_mgr_handle_t mgr_handle,
         }
         cJSON_Delete(response_root);
     } else if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND) {
-        ESP_LOGW(TAG, "Failed to process MCP message: %s", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "Failed to process MCP message: %s (%.*s)",
+                 esp_err_to_name(ret),
+                 (int)(outbuf && outlen > 0 ? (outlen < 180 ? outlen : 180) : 0),
+                 (outbuf && outlen > 0) ? (const char *)outbuf : "");
     }
 
     if (outbuf) esp_mcp_mgr_req_destroy_response(mgr_handle, outbuf);

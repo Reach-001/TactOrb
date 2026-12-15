@@ -117,9 +117,11 @@ static bool s_origin_is_center = false;
 static uint32_t s_phase_t0_ms = 0;
 static uint32_t s_last_tick_ms = 0;
 static uint32_t s_ripple_t0_ms = 0;
+static uint32_t s_last_edge_inv_ms = 0;
 static bool s_extra_ripple = false;
 static bool s_need_full_clear_once = false;
 static bool s_flush_attached = false;
+static bool s_live_passthrough = false;
 
 /* Performance counters (logged every 2s while active) */
 static uint32_t s_perf_frames = 0;
@@ -304,6 +306,59 @@ static void pill_destroy(void)
     s_pill_tap_cb = NULL;
 }
 
+static void pill_apply_layout(void)
+{
+    if (!s_pill_box) return;
+    bool dark = app_ui_is_dark();
+    const app_ui_theme_t *th = app_ui_theme_get(dark);
+    if (s_live_passthrough) {
+        /* Compact floating pill tucked near bottom bezel so operated app UI stays unobstructed */
+        lv_obj_set_size(s_pill_box, 236, 50);
+        lv_obj_align(s_pill_box, LV_ALIGN_TOP_MID, 0, 372);
+        lv_obj_set_style_bg_color(s_pill_box, dark ? lv_color_hex(0x16161C) : lv_color_hex(0xF6F3EE), 0);
+        lv_obj_set_style_bg_opa(s_pill_box, LV_OPA_90, 0);
+        lv_obj_set_style_radius(s_pill_box, 25, 0);
+        lv_obj_set_style_border_width(s_pill_box, 1, 0);
+        lv_obj_set_style_border_color(s_pill_box, th->accent, 0);
+        lv_obj_set_style_border_opa(s_pill_box, LV_OPA_50, 0);
+        lv_obj_set_style_pad_ver(s_pill_box, 3, 0);
+        if (s_pill_title) {
+            lv_obj_set_width(s_pill_title, 212);
+            lv_obj_set_style_text_font(s_pill_title, UI_FONT_CN_CAPTION, 0);
+            lv_obj_set_style_text_color(s_pill_title, dark ? lv_color_hex(0xEFECE6) : th->label, 0);
+            lv_obj_align(s_pill_title, LV_ALIGN_TOP_MID, 0, 0);
+        }
+        if (s_pill_sub) {
+            lv_obj_set_width(s_pill_sub, 216);
+            lv_obj_set_style_text_font(s_pill_sub, UI_FONT_CN_CAPTION, 0);
+            lv_obj_set_style_text_color(s_pill_sub, th->muted, 0);
+            lv_obj_align(s_pill_sub, LV_ALIGN_BOTTOM_MID, 0, 0);
+        }
+    } else {
+        lv_obj_set_size(s_pill_box, 260, 58);
+        lv_obj_align(s_pill_box, LV_ALIGN_TOP_MID, 0, 312);
+        lv_obj_set_style_bg_color(s_pill_box, th->bg, 0);
+        lv_obj_set_style_bg_opa(s_pill_box, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_pill_box, 14, 0);
+        lv_obj_set_style_border_width(s_pill_box, 0, 0);
+        lv_obj_set_style_pad_ver(s_pill_box, 2, 0);
+        if (s_pill_title) {
+            lv_obj_set_width(s_pill_title, 250);
+            lv_obj_set_style_text_font(s_pill_title, UI_FONT_CN_BODY, 0);
+            lv_obj_set_style_text_color(s_pill_title, dark ? lv_color_hex(0xD8D3CA) : th->label, 0);
+            lv_obj_align(s_pill_title, LV_ALIGN_TOP_MID, 0, 0);
+        }
+        if (s_pill_sub) {
+            lv_obj_set_width(s_pill_sub, 256);
+            lv_obj_set_style_text_font(s_pill_sub, UI_FONT_CN_CAPTION, 0);
+            lv_obj_set_style_text_color(s_pill_sub, th->muted, 0);
+            lv_obj_align(s_pill_sub, LV_ALIGN_BOTTOM_MID, 0, 0);
+        }
+    }
+    lv_obj_move_foreground(s_pill_box);
+    lv_obj_update_layout(s_pill_box);
+}
+
 void app_ui_aura_set_pill(const char *status_txt, const char *subtitle_txt,
                           void (*on_tap)(void))
 {
@@ -321,38 +376,25 @@ void app_ui_aura_set_pill(const char *status_txt, const char *subtitle_txt,
     if (!s_pill_box) {
         newly_created = true;
         changed = true;
-        /* Minimalist bare floating caption on lv_scr_act() so snapshot captures it seamlessly.
-         * Match theme bg so underlying watch-face battery digits never bleed behind the caption. */
-        const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+        /* Minimalist floating caption on lv_scr_act() so snapshot captures it on HOME,
+         * and kept foregrounded over sub-pages during live AI app automation. */
         s_pill_box = lv_obj_create(lv_scr_act());
         lv_obj_remove_style_all(s_pill_box);
-        lv_obj_set_size(s_pill_box, 260, 58);
-        lv_obj_align(s_pill_box, LV_ALIGN_TOP_MID, 0, 312);
-        lv_obj_set_style_bg_color(s_pill_box, th->bg, 0);
-        lv_obj_set_style_bg_opa(s_pill_box, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(s_pill_box, 14, 0);
-        lv_obj_set_style_pad_ver(s_pill_box, 2, 0);
         lv_obj_clear_flag(s_pill_box, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(s_pill_box, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(s_pill_box, on_pill_clicked, LV_EVENT_CLICKED, NULL);
 
         s_pill_title = lv_label_create(s_pill_box);
-        lv_obj_set_width(s_pill_title, 250);
         lv_label_set_long_mode(s_pill_title, LV_LABEL_LONG_CLIP);
-        lv_obj_set_style_text_font(s_pill_title, UI_FONT_CN_BODY, 0);
-        lv_obj_set_style_text_color(s_pill_title, lv_color_hex(0xD8D3CA), 0);
         lv_obj_set_style_text_align(s_pill_title, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(s_pill_title, LV_ALIGN_TOP_MID, 0, 0);
         lv_obj_clear_flag(s_pill_title, LV_OBJ_FLAG_CLICKABLE);
 
         s_pill_sub = lv_label_create(s_pill_box);
-        lv_obj_set_width(s_pill_sub, 256);
         lv_label_set_long_mode(s_pill_sub, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_font(s_pill_sub, UI_FONT_CN_CAPTION, 0);
-        lv_obj_set_style_text_color(s_pill_sub, lv_color_hex(0x8E8E93), 0);
         lv_obj_set_style_text_align(s_pill_sub, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(s_pill_sub, LV_ALIGN_BOTTOM_MID, 0, 0);
         lv_obj_clear_flag(s_pill_sub, LV_OBJ_FLAG_CLICKABLE);
+
+        pill_apply_layout();
     }
 
     if (s_pill_title && (newly_created || strcmp(s_pill_last_title, t_str) != 0)) {
@@ -368,6 +410,78 @@ void app_ui_aura_set_pill(const char *status_txt, const char *subtitle_txt,
     if (changed) {
         s_bg_dirty = true;
     }
+}
+
+void app_ui_aura_invalidate_bg(void)
+{
+    pill_apply_layout();
+    if (s_live_passthrough) {
+        s_bg_valid = false;
+        s_need_full_clear_once = true;
+        if (s_state != AURA_IDLE) {
+            lv_obj_invalidate(lv_scr_act());
+        }
+    } else {
+        s_bg_dirty = true;
+    }
+}
+
+static void aura_flush_blend_cb(const lv_area_t *area, lv_color_t *color_map);
+static void invalidate_edge_strips(void);
+
+void app_ui_aura_set_live_passthrough(bool enable)
+{
+    s_live_passthrough = enable;
+    if (s_state == AURA_IDLE) return;
+
+    if (enable) {
+        /* Switch from frozen snapshot stream to real-time LVGL flush compositing so
+         * AI-operated pages & animations run live beneath the glowing Aura bezel. */
+        s_bg_valid = false;
+        s_bg_dirty = false;
+        s_extra_ripple = false;
+        s_refract_active = false;
+        if (s_state == AURA_WAKE) {
+            s_state = s_target_after_wake;
+            s_phase_t0_ms = lv_tick_get();
+        }
+        if (!s_flush_attached) {
+            bsp_display_set_post_blend_cb(aura_flush_blend_cb);
+            s_flush_attached = true;
+        }
+        pill_apply_layout();
+        s_need_full_clear_once = true;
+        lv_obj_invalidate(lv_scr_act());
+    } else {
+        pill_apply_layout();
+        s_bg_dirty = true;
+        if (s_state != AURA_WAKE && s_state != AURA_DISMISS) {
+            capture_bg_snapshot();
+            s_need_full_clear_once = true;
+        }
+    }
+}
+
+void app_ui_aura_on_ai_action(void)
+{
+    if (s_state == AURA_IDLE || s_state == AURA_DISMISS) return;
+    /* Crisp energetic flare along the bezel confirming AI just performed an app action */
+    if (s_audio_smooth < 70.0f) s_audio_smooth = 78.0f;
+    s_state_bright = 1.24f;
+    if (!s_live_passthrough) {
+        app_ui_aura_pulse_ripple();
+    } else {
+        s_last_edge_inv_ms = 0;
+        invalidate_edge_strips();
+    }
+}
+
+bool app_ui_aura_point_in_pill(int16_t x, int16_t y)
+{
+    if (!s_pill_box || lv_obj_has_flag(s_pill_box, LV_OBJ_FLAG_HIDDEN)) return false;
+    lv_area_t a;
+    lv_obj_get_coords(s_pill_box, &a);
+    return (x >= a.x1 - 14 && x <= a.x2 + 14 && y >= a.y1 - 14 && y <= a.y2 + 14);
 }
 
 /* ---- IRAM_ATTR Zero-PSRAM Zero-Divide DDA Post-Render Flush Compositor ---- */
@@ -673,11 +787,6 @@ static void aura_step_frame(uint32_t now)
         bsp_ai_get_status(&st);
         if (st.state == BSP_AI_STATE_LISTENING || st.state == BSP_AI_STATE_SPEAKING) {
             s_audio_raw = (float)st.audio_level;
-        } else if (st.state == BSP_AI_STATE_THINKING || st.state == BSP_AI_STATE_CONNECTING) {
-            s_audio_raw = 0.0f;
-        } else if (st.state == BSP_AI_STATE_ERROR) {
-            float t = (float)now * 0.0024f;
-            s_audio_raw = 14.0f + 14.0f * (0.5f + 0.5f * sinf(t));
         } else {
             s_audio_raw = 0.0f;
         }
@@ -809,12 +918,20 @@ static void aura_step_frame(uint32_t now)
             s_need_full_clear_once = true;
             wake_sweeping = false;
             interior_env = 0U;
+            /* If woken directly on top of a dynamic sub-page, switch to live LVGL compositing
+             * right after the 500ms wake wave finishes so timers/toys stay live underneath. */
+            if (!s_demo_mode && app_ui_get_page() != APP_UI_PAGE_HOME) {
+                s_live_passthrough = true;
+                s_bg_valid = false;
+                pill_apply_layout();
+            }
         }
     } else if (s_state == AURA_DISMISS) {
         if (el_ms >= AURA_DISMISS_MS) {
             s_state = AURA_IDLE;
             s_life_env = 0.0f;
             s_demo_mode = false;
+            s_live_passthrough = false;
             if (s_flush_attached) {
                 bsp_display_set_post_blend_cb(NULL);
                 s_flush_attached = false;
@@ -1083,8 +1200,8 @@ static void aura_step_frame(uint32_t now)
         s_perf_win_ms = now;
     }
 
-    /* 7. Direct Ping-Pong QSPI DMA Stream (bypasses LVGL 60-tick/font redraw -> locked 60FPS!) */
-    if (s_bg_valid) {
+    /* 7. Direct Ping-Pong QSPI DMA Stream on static HOME; Live LVGL flush compositing on sub-pages */
+    if (s_bg_valid && !s_live_passthrough) {
         bool refresh_now = false;
         if (!wake_sweeping && s_state != AURA_DISMISS) {
             if (s_bg_dirty || (uint32_t)(now - s_bg_last_cap_ms) >= 2000U) {
@@ -1098,6 +1215,7 @@ static void aura_step_frame(uint32_t now)
     } else {
         if (s_need_full_clear_once || full_screen_dirty) {
             s_need_full_clear_once = false;
+            s_last_edge_inv_ms = now;
             lv_obj_invalidate(lv_scr_act());
         } else if (wake_sweeping) {
             int rad = front1 + reach_hw + 24;
@@ -1107,7 +1225,8 @@ static void aura_step_frame(uint32_t now)
                 invalidate_rect_clamped(s_origin_x - rad, s_origin_y - rad,
                                         s_origin_x + rad, s_origin_y + rad);
             }
-        } else {
+        } else if (!s_live_passthrough || (uint32_t)(now - s_last_edge_inv_ms) >= 32U) {
+            s_last_edge_inv_ms = now;
             invalidate_edge_strips();
         }
     }
@@ -1195,6 +1314,8 @@ static void start_wake_at(int16_t ox, int16_t oy, bool is_center, bool demo_only
     ensure_d_lut(ox, oy);
 
     /* Capture clean live screen snapshot ONCE before starting t=0ms clock */
+    s_live_passthrough = false;
+    s_last_edge_inv_ms = 0;
     pill_destroy();
     capture_bg_snapshot();
 
@@ -1290,6 +1411,24 @@ void app_ui_aura_dismiss(void)
     s_phase_t0_ms = lv_tick_get();
     s_dismiss_start_life = (s_life_env > 0.05f) ? s_life_env : 0.5f;
     s_need_full_clear_once = true;
+}
+
+void app_ui_aura_stop_now(void)
+{
+    if (s_state == AURA_IDLE && !s_flush_attached && !s_pill_box) return;
+    s_state = AURA_IDLE;
+    s_life_env = 0.0f;
+    s_demo_mode = false;
+    s_live_passthrough = false;
+    s_extra_ripple = false;
+    s_refract_active = false;
+    if (s_flush_attached) {
+        bsp_display_set_post_blend_cb(NULL);
+        s_flush_attached = false;
+    }
+    pill_destroy();
+    if (s_aura_timer) lv_timer_pause(s_aura_timer);
+    lv_obj_invalidate(lv_scr_act());
 }
 
 app_ui_aura_state_t app_ui_aura_get_state(void)

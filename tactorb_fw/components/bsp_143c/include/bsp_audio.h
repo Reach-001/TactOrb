@@ -39,6 +39,7 @@ esp_err_t bsp_audio_play_press_async(void);
 esp_err_t bsp_audio_play_success_async(void);
 esp_err_t bsp_audio_play_woodfish_async(void);
 esp_err_t bsp_audio_play_timer_done_async(void);
+void bsp_audio_stop_timer_alarm(void);
 /* Polyphonic overlapping warm-glass boot chord (680ms) with synchronized
  * haptic beats at each note onset (called from boot_welcome_task). */
 esp_err_t bsp_audio_play_boot_chime(void);
@@ -59,6 +60,7 @@ void bsp_audio_ai_session_end(void);
 esp_err_t bsp_audio_ai_read_pcm16k(int16_t *out_mono, size_t samples_16k, uint8_t *out_level_pct);
 esp_err_t bsp_audio_ai_write_pcm48k_mono(const int16_t *in_mono, size_t samples_48k, uint8_t *out_level_pct);
 void bsp_audio_ai_flush_silence(void);
+void bsp_audio_ai_flush_mic(void);
 
 #ifdef __cplusplus
 }

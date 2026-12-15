@@ -63,10 +63,27 @@ void app_ui_pages_wallet_quick_switch(void);
 /** Pre-select a card index (0=Card1, 1=Card2, 2=CE Share) for the next Wallet build. */
 void app_ui_wallet_set_initial_card(int card_idx);
 
+/** Programmatically flip to and activate a card (0=Card1, 1=Card2, 2=CE Share);
+ * works both when Wallet is already open and before opening Wallet. */
+void app_ui_wallet_select_card(int card_idx);
+
 #define APP_UI_DICE_BACK_WIDTH 48
 
 /** Trigger an immediate physical 3D dice roll when on the 3D dice page. */
 void app_ui_pages_dice_roll_now(void);
+
+/** Programmatic app automation APIs (invoked on Core 1 LVGL by AI MCP dispatcher). */
+int app_ui_pages_get_face(void);
+const char *app_ui_pages_get_face_name(void);
+void app_ui_pages_set_face(int face_idx);
+void app_ui_pages_quick_animate_brightness(int target_pct);
+void app_ui_pages_quick_animate_volume(int target_pct);
+void app_ui_pages_quick_sync_volume(void);
+void app_ui_pages_woodfish_knock(int count);
+unsigned app_ui_pages_woodfish_get_count(void);
+void app_ui_pages_ratchet_spin(int mode, int dir);
+void app_ui_pages_pet_stroke(void);
+void app_ui_pages_haptic_set_preset(int preset_idx);
 
 typedef enum {
     APP_UI_AI_WAKE_DEFAULT = 0,  /* Launcher / Dock button: bottom-center rim bloom */
@@ -83,13 +100,25 @@ void app_ui_pages_ai_pulse_back_tap(void);
 /** Toggle Pomodoro timer from IMU face-down flip gesture. */
 void app_ui_focus_toggle_from_flip(void);
 
-/** Programmatically start/stop Pomodoro focus timer (used by AI MCP). */
+/** Programmatically control Pomodoro focus timer (used by AI MCP). */
 void app_ui_focus_start_minutes(int minutes);
+void app_ui_focus_start_rest(int minutes);
+void app_ui_focus_pause(void);
+void app_ui_focus_resume(void);
 void app_ui_focus_stop(void);
 
 /** True if the Pomodoro focus timer is actively counting down. */
 bool app_ui_focus_is_running(void);
+/** True while the Pomodoro completion alarm (chime + rhythmic haptic) is actively ringing. */
+bool app_ui_focus_is_alarming(void);
+/** Stop the active Pomodoro completion alarm immediately while keeping the Done card visible. */
+void app_ui_focus_silence_alarm(void);
+/** One-shot edge query: true once when countdown reaches 0 so shell can wake AOD & jump to Focus. */
+bool app_ui_focus_consume_just_finished(void);
 bool app_ui_focus_get_live(int *out_remain_sec, bool *out_resting, bool *out_paused);
+/** Get live Pomodoro state plus 0..1000 remaining progress permille (for AOD bezel ring). */
+bool app_ui_focus_get_progress(int *out_remain_sec, int *out_total_sec,
+                               int *out_permille, bool *out_resting, bool *out_paused);
 
 #ifdef __cplusplus
 }

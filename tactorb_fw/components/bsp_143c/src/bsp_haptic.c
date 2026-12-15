@@ -1120,6 +1120,13 @@ static uint8_t effect_gain(bsp_haptic_effect_t effect, uint8_t master)
         case BSP_HAPTIC_ERROR:   weight = 84;  break; /* Crisp 3-beat staccato warning */
         case BSP_HAPTIC_THUMP:   weight = 100; break; /* Weighty low-end impact */
         case BSP_HAPTIC_BUZZ:    weight = 68;  break; /* Balanced wearable alert */
+        case BSP_HAPTIC_ALARM: {
+            /* Soft-firm tabletop timer alarm (-20% again): 48..51% smooth resonant pulse */
+            uint8_t g = scale_gain(master, 77);
+            if (g < 48) g = 48;
+            if (g > 51) g = 51;
+            return g;
+        }
         default: return 0;
     }
     return scale_gain(master, weight);
@@ -1227,12 +1234,14 @@ static void haptic_worker_task(void *arg)
         if (eff == BSP_HAPTIC_SUCCESS) base = BSP_HAPTIC_TICK;
         else if (eff == BSP_HAPTIC_DOUBLE) base = BSP_HAPTIC_CLICK;
         else if (eff == BSP_HAPTIC_ERROR) base = BSP_HAPTIC_CLICK;
+        else if (eff == BSP_HAPTIC_ALARM) base = BSP_HAPTIC_BUZZ;
         uint8_t play_gain = effect_gain(eff, gain);
         if (!play_gain) continue;
-        const bool loop_inf = base == BSP_HAPTIC_BUZZ;
+        const bool loop_inf = (base == BSP_HAPTIC_BUZZ);
         const uint32_t click_ms = s_wave_ms[hap_wave_id(BSP_HAPTIC_CLICK) - 1];
         const uint32_t tap_ms   = s_wave_ms[hap_wave_id(BSP_HAPTIC_TAP) - 1];
-        const uint32_t dur_ms   = s_wave_ms[hap_wave_id(base) - 1];
+        const uint32_t dur_ms   = (eff == BSP_HAPTIC_ALARM) ? 160U
+                                                            : s_wave_ms[hap_wave_id(base) - 1];
 
         /* Blank IMU ZUPT calibration during motor vibration (kept active until
          * 60ms of quiet via queue timeout, so rapid wheel ticks never stall!) */
@@ -1249,7 +1258,11 @@ static void haptic_worker_task(void *arg)
             last_tick = last_pulse_end;
             have_tick = true;
         }
-        if (eff == BSP_HAPTIC_DOUBLE && wait_next_beat(115)) {
+        if (eff == BSP_HAPTIC_ALARM && wait_next_beat(95)) {
+            /* Soft-firm double-burst tabletop resonance: 160ms @ 48-51% -> 95ms gap -> 240ms @ 51% */
+            if (!trigger_sram_play(hap_wave_id(BSP_HAPTIC_BUZZ), rail, 51, true, 240U)) continue;
+            last_pulse_end = xTaskGetTickCount();
+        } else if (eff == BSP_HAPTIC_DOUBLE && wait_next_beat(115)) {
             /* Distinct double-tap: 92% CLICK -> 115ms clean separation -> 100% CLICK */
             uint8_t accent = scale_gain(gain, 100);
             if (!trigger_sram_play(hap_wave_id(BSP_HAPTIC_CLICK), rail, accent, false, click_ms)) continue;

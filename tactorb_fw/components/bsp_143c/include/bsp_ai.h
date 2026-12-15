@@ -49,14 +49,30 @@ typedef struct {
  * be thread-safe (e.g. post to Core 1 LVGL action queue).
  */
 typedef struct {
+    /* Read-only state queries (Core 0 safe) */
     bool (*get_dark_theme)(void);
     bool (*get_focus_state)(int *out_remain_sec, bool *out_resting, bool *out_paused);
+    const char *(*get_current_page)(void);
+    const char *(*get_watchface_name)(void);
+    unsigned (*get_woodfish_count)(void);
+
+    /* Automated UI navigation & live app operation hooks (Core 0 -> Core 1 queue) */
+    void (*on_navigate)(const char *page_key);
+    void (*on_go_back)(bool to_home);
     void (*on_set_brightness)(uint8_t pct);
+    void (*on_set_volume)(uint8_t pct);
     void (*on_set_theme)(bool dark);
+    void (*on_set_watchface)(int face_idx);
+    void (*on_set_haptic_preset)(int preset_idx);
+    void (*on_nfc_select_card)(int card_idx); /* 0=Card1, 1=Card2, 2=CE Share */
     void (*on_focus_start)(int minutes);
+    void (*on_focus_rest)(int minutes);
+    void (*on_focus_pause)(bool pause);       /* true=pause, false=resume */
     void (*on_focus_stop)(void);
-    void (*on_nfc_start_share)(void);
     void (*on_roll_dice)(void);
+    void (*on_knock_woodfish)(int count);
+    void (*on_spin_ratchet)(int mode);        /* -1=keep, 0=aperture, 1=crown, 2=lock */
+    void (*on_pet_companion)(void);
 } bsp_ai_app_hooks_t;
 
 /** Initialize bsp_ai (loads NVS server URL, prepares MCP tool engine; zero RF/network). */

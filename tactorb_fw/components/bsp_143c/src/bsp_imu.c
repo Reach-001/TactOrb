@@ -91,9 +91,12 @@ static void imu_cal_save_nvs(const imu_cal_blob_t *blob)
 #define LSM6DSV_REG_TAP_DUR             0x5A
 #define LSM6DSV_REG_WAKE_UP_THS         0x5B
 
-/* Z-axis tap threshold at +-4g FS: 1 LSB = 4g/32 = 0.125g -> 5 = 0.625g
- * (responsive to gentle back-shell finger tap through enclosure). */
-#define IMU_BACK_TAP_THS_Z              5
+/* Z-axis tap threshold at +-4g FS: 1 LSB = 4g/32 = 0.125g -> 11 = 1.375g
+ * (raised from 5/0.625g to reject desk set-downs, button clicks, and casual handling
+ * while staying crisp for deliberate back-shell double-taps on a lightweight orb). */
+#define IMU_BACK_TAP_THS_Z              11
+/* TAP_DUR (0x5A) @ 480Hz: DUR=6 (400ms max gap) | QUIET=3 (25ms) | SHOCK=2 (33ms max pulse) */
+#define IMU_BACK_TAP_DUR_REG            0x6E
 
 static esp_err_t lsm6dsv16x_configure(i2c_master_dev_handle_t dev)
 {
@@ -114,14 +117,14 @@ static esp_err_t lsm6dsv16x_configure(i2c_master_dev_handle_t dev)
      * - FUNCTIONS_ENABLE (0x50): INTERRUPTS_ENABLE=1 (bit7)
      * - TAP_CFG0 (0x56): TAP_Z_EN=1 (bit1) | LIR=1 (bit0 latched until TAP_SRC read)
      * - TAP_THS_6D (0x59): TAP_THS_Z[4:0] = IMU_BACK_TAP_THS_Z
-     * - TAP_DUR (0x5A): DUR=7 (~467ms max gap) | QUIET=3 (~25ms) | SHOCK=3 (~50ms)
+     * - TAP_DUR (0x5A): DUR=6 (~400ms max gap) | QUIET=3 (~25ms) | SHOCK=2 (~33ms crisp impulse)
      * - WAKE_UP_THS (0x5B): SINGLE_DOUBLE_TAP=1 (bit7) */
     ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_FUNCTIONS_ENABLE, 0x80), TAG, "LSM FUNC_EN");
     ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_CFG0, 0x03), TAG, "LSM TAP_CFG0");
-    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_CFG1, 0x00), TAG, "LSM TAP_CFG1");
-    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_CFG2, 0x00), TAG, "LSM TAP_CFG2");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_CFG1, 0x1F), TAG, "LSM TAP_CFG1");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_CFG2, 0x1F), TAG, "LSM TAP_CFG2");
     ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_THS_6D, IMU_BACK_TAP_THS_Z & 0x1F), TAG, "LSM TAP_THS_6D");
-    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_DUR, 0x7F), TAG, "LSM TAP_DUR");
+    ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_TAP_DUR, IMU_BACK_TAP_DUR_REG), TAG, "LSM TAP_DUR");
     ESP_RETURN_ON_ERROR(imu_write_reg(dev, LSM6DSV_REG_WAKE_UP_THS, 0x80), TAG, "LSM WAKE_UP_THS");
 
     /* Flush any stale boot tap latch */
@@ -207,8 +210,9 @@ static void imu_worker_task(void *arg)
     int64_t tap_suppress_until_us = last_us + 1500000LL; /* Ignore boot settling taps */
     int64_t tap_cooldown_until_us = 0;
 
-    /* ZUPT stationary counter */
+    /* ZUPT stationary counter & sustained handling motion counter */
     uint32_t still_frames = 0;
+    uint8_t motion_hits = 0;
 
     /* Manual calibration accumulator */
     bool cal_active = false;
@@ -220,6 +224,7 @@ static void imu_worker_task(void *arg)
             last_us = esp_timer_get_time();
             tap_suppress_until_us = last_us + 300000LL;
             still_frames = 0;
+            motion_hits = 0;
             vTaskDelay(pdMS_TO_TICKS(40));
             continue;
         }
@@ -229,6 +234,7 @@ static void imu_worker_task(void *arg)
             last_us = esp_timer_get_time();
             tap_suppress_until_us = last_us + 450000LL;
             still_frames = 0;
+            motion_hits = 0;
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -349,6 +355,19 @@ static void imu_worker_task(void *arg)
                 }
             } else if (shake_hits > 0) {
                 shake_hits--;
+            }
+
+            /* Suppress back double-tap during sustained handling / wrist rotation / pocket jostling.
+             * Requiring >= 3 consecutive frames (~45ms) > 130 dps avoids blocking brief tap torque. */
+            float gyro_sum = fabsf(gx) + fabsf(gy) + fabsf(gz);
+            if (!s_vib_blank && gyro_sum > 130.0f) {
+                if (motion_hits < 10) motion_hits++;
+                if (motion_hits >= 3) {
+                    int64_t until = now + 450000LL;
+                    if (until > tap_suppress_until_us) tap_suppress_until_us = until;
+                }
+            } else if (motion_hits > 0) {
+                motion_hits--;
             }
 
             if (cal_active) {

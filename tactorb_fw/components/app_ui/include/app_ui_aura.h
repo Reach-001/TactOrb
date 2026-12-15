@@ -82,6 +82,10 @@ void app_ui_aura_set_audio_level(uint8_t level_pct);
 /** Begin Phase 5 smooth edge contraction & fade-out (320ms), then release flush hook. */
 void app_ui_aura_dismiss(void);
 
+/** Immediately stop Aura & detach flush/stream hook without 320ms animation
+ * (used when navigating away to another page so old snapshot never paints over new UI). */
+void app_ui_aura_stop_now(void);
+
 /** Current Aura state and active flag (true whenever not AURA_IDLE). */
 app_ui_aura_state_t app_ui_aura_get_state(void);
 bool app_ui_aura_is_active(void);
@@ -91,6 +95,21 @@ bool app_ui_aura_is_demo(void);
  * (auto-hidden when Aura dismisses; pass NULL/"" to hide immediately). */
 void app_ui_aura_set_pill(const char *status_txt, const char *subtitle_txt,
                           void (*on_tap)(void));
+
+/** Mark cached live-screen snapshot dirty and sync pill colors with current theme
+ * (call after theme switch or live complication change while Aura is active). */
+void app_ui_aura_invalidate_bg(void);
+
+/** Switch Aura between 60FPS static-HOME snapshot stream (false) and real-time LVGL
+ * live-compositing passthrough (true) so AI-operated sub-pages (Focus, Wallet, Dice,
+ * Woodfish, Quick, Settings) animate smoothly with the glowing Aura bezel intact. */
+void app_ui_aura_set_live_passthrough(bool enable);
+
+/** Subtle chromatic rim energy pulse when AI executes an automated UI action. */
+void app_ui_aura_on_ai_action(void);
+
+/** True if screen coordinate (x, y) falls inside the floating AI status pill (with touch margin). */
+bool app_ui_aura_point_in_pill(int16_t x, int16_t y);
 
 #ifdef __cplusplus
 }

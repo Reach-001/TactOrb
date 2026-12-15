@@ -493,7 +493,8 @@ static esp_err_t esp_xiaozhi_chat_hello_handler(esp_xiaozhi_chat_t *xiaozhi_chat
 static esp_err_t esp_xiaozhi_chat_goodbye_handler(esp_xiaozhi_chat_t *xiaozhi_chat, cJSON *root)
 {
     cJSON *session_id = cJSON_GetObjectItem(root, "session_id");
-    if (session_id == NULL || strcmp(xiaozhi_chat->session_id, session_id->valuestring) == 0) {
+    if (session_id == NULL || !cJSON_IsString(session_id) ||
+        strcmp(xiaozhi_chat->session_id, session_id->valuestring) == 0) {
         esp_event_post(ESP_XIAOZHI_CHAT_EVENTS, ESP_XIAOZHI_CHAT_EVENT_SERVER_GOODBYE, NULL, 0, portMAX_DELAY);
     }
 
@@ -1423,14 +1424,16 @@ esp_err_t esp_xiaozhi_chat_start(esp_xiaozhi_chat_handle_t chat_hd)
     ret = esp_mcp_mgr_init(mcp_mgr_config, &xiaozhi_chat->mcp_mgr_handle);
     ESP_GOTO_ON_ERROR(ret, error, TAG, "Failed to initialize MCP manager: %s", esp_err_to_name(ret));
 
-    ret = esp_mcp_mgr_start(xiaozhi_chat->mcp_mgr_handle);
-    ESP_GOTO_ON_ERROR(ret, error, TAG, "Failed to start MCP manager: %s", esp_err_to_name(ret));
-
+    /* Register MCP endpoint and cache transport handle BEFORE starting WebSocket/MQTT,
+     * otherwise a fast connect event can arrive while mcp_chat_handle is still 0 and be dropped! */
     ret = esp_mcp_mgr_register_endpoint(xiaozhi_chat->mcp_mgr_handle, "mcp_server", NULL);
     ESP_GOTO_ON_ERROR(ret, error, TAG, "Failed to register MCP endpoint: %s", esp_err_to_name(ret));
 
     ret = esp_xiaozhi_mcp_get_handle(xiaozhi_chat->mcp_mgr_handle, &xiaozhi_chat->mcp_chat_handle);
     ESP_GOTO_ON_ERROR(ret, error, TAG, "Failed to get transport handle from MCP: %s", esp_err_to_name(ret));
+
+    ret = esp_mcp_mgr_start(xiaozhi_chat->mcp_mgr_handle);
+    ESP_GOTO_ON_ERROR(ret, error, TAG, "Failed to start MCP manager: %s", esp_err_to_name(ret));
 
     ESP_LOGD(TAG, "MCP manager initialized with %s transport", xiaozhi_chat->use_mqtt ? "MQTT" : "WebSocket");
 
@@ -1438,9 +1441,12 @@ esp_err_t esp_xiaozhi_chat_start(esp_xiaozhi_chat_handle_t chat_hd)
 
 error:
 
-    esp_mcp_mgr_stop(xiaozhi_chat->mcp_mgr_handle);
-    esp_mcp_mgr_deinit(xiaozhi_chat->mcp_mgr_handle);
-    xiaozhi_chat->mcp_mgr_handle = 0;
+    if (xiaozhi_chat->mcp_mgr_handle) {
+        esp_mcp_mgr_stop(xiaozhi_chat->mcp_mgr_handle);
+        esp_mcp_mgr_deinit(xiaozhi_chat->mcp_mgr_handle);
+        xiaozhi_chat->mcp_mgr_handle = 0;
+    }
+    xiaozhi_chat->mcp_chat_handle = 0;
 
     return ret;
 }

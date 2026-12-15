@@ -14,7 +14,7 @@
  *   live underlay reveal, threshold detent haptic, and 180ms ease-out settle.
  * - Modal overlays (AI / WALLET) slide up from bottom, dim/recede HOME, and
  *   dismiss via swipe-down, edge swipe, or tapping the visible dark scrim.
- * - Living device loop: 15s idle on HOME enters minimalist AMOLED AOD (12%
+ * - Living device loop: 15s idle on HOME enters minimalist AMOLED AOD (38%
  *   smooth brightness fade + quiet time-only face); 60s idle on sub-pages
  *   auto-returns to HOME (paused during active Pomodoro or Captive Portal).
  */
@@ -63,9 +63,10 @@ static const char *TAG = "app_ui";
 #define TICK_PERIOD_MS      100
 
 /* ---- living system timeouts ---- */
-#define AOD_IDLE_MS         15000
-#define AUTO_HOME_IDLE_MS   60000
-#define AOD_BRIGHTNESS_PCT  12
+#define AOD_IDLE_MS             15000
+#define FOCUS_AUTO_AOD_IDLE_MS  20000
+#define AUTO_HOME_IDLE_MS       60000
+#define AOD_BRIGHTNESS_PCT  38
 
 static bool s_dark = true;
 static lv_obj_t *s_scr = NULL;
@@ -122,15 +123,52 @@ static bool s_double_tap_inited = false;
 static uint32_t s_last_double_tap_seq = 0;
 static uint32_t s_last_touch_samples = 0;
 static uint32_t s_last_touch_ms = 0;
+static bool s_touch_prev_pressed = false;
 static bool s_ai_overlay_active = false;
 static bool s_ai_enter_pending = false;
 static uint32_t s_ai_overlay_t0_ms = 0;
+static uint32_t s_ai_idle_since_ms = 0;
+static const char * volatile s_cur_page_key = "home";
 
 static void gesture_cb(lv_event_t *e);
 static void build_home_container(void);
 static void router_build_subpage(app_ui_page_t page, const char *param, lv_dir_t from);
+static void router_go_ex(app_ui_page_t page, const char *param, lv_dir_t from, bool push, bool preserve_ai);
 static void router_go(app_ui_page_t page, const char *param, lv_dir_t from, bool push);
+static void router_pop_now_ex(bool skip_enter, bool preserve_ai);
 static void close_overlay_anim(void);
+
+static void update_cur_page_key(app_ui_page_t page, const char *param)
+{
+    switch (page) {
+    case APP_UI_PAGE_HOME:     s_cur_page_key = "home"; break;
+    case APP_UI_PAGE_EDIT:     s_cur_page_key = "edit"; break;
+    case APP_UI_PAGE_QUICK:    s_cur_page_key = "quick"; break;
+    case APP_UI_PAGE_LAUNCHER: s_cur_page_key = "launcher"; break;
+    case APP_UI_PAGE_WALLET:   s_cur_page_key = "wallet"; break;
+    case APP_UI_PAGE_AI:       s_cur_page_key = "ai"; break;
+    case APP_UI_PAGE_TOOLS:    s_cur_page_key = "tools"; break;
+    case APP_UI_PAGE_TOYS:     s_cur_page_key = "toys"; break;
+    case APP_UI_PAGE_GLANCE:   s_cur_page_key = "glance"; break;
+    case APP_UI_PAGE_FOCUS:    s_cur_page_key = "focus"; break;
+    case APP_UI_PAGE_WIFI:     s_cur_page_key = "wifi"; break;
+    case APP_UI_PAGE_DOCK:     s_cur_page_key = "dock"; break;
+    case APP_UI_PAGE_SETTINGS: s_cur_page_key = "settings"; break;
+    case APP_UI_PAGE_DIAG:     s_cur_page_key = "diag"; break;
+    case APP_UI_PAGE_STUB:
+        if (param && strcmp(param, "骰子") == 0)           s_cur_page_key = "dice";
+        else if (param && strcmp(param, "木鱼") == 0)      s_cur_page_key = "woodfish";
+        else if (param && strcmp(param, "棘轮") == 0)      s_cur_page_key = "ratchet";
+        else if (param && strcmp(param, "电子宠物") == 0)  s_cur_page_key = "pet";
+        else if (param && strcmp(param, "触觉反馈") == 0)  s_cur_page_key = "haptic";
+        else if (param && strcmp(param, "关于设备") == 0)  s_cur_page_key = "about";
+        else                                               s_cur_page_key = "stub";
+        break;
+    default:
+        s_cur_page_key = "home";
+        break;
+    }
+}
 
 /* ---- animation wrappers (strict -Werror=cast-function-type safe) ---- */
 
@@ -176,9 +214,12 @@ static void enter_ambient(void)
 {
     if (s_ambient || s_page != APP_UI_PAGE_HOME) return;
     s_ambient = true;
-    s_target_brightness = AOD_BRIGHTNESS_PCT;
+    int aod_br = (s_user_brightness < AOD_BRIGHTNESS_PCT)
+                     ? (int)s_user_brightness
+                     : AOD_BRIGHTNESS_PCT;
+    s_target_brightness = aod_br;
     app_ui_pages_set_ambient(true);
-    ESP_LOGI(TAG, "Enter AMOLED AOD ambient mode");
+    ESP_LOGI(TAG, "Enter AMOLED AOD ambient mode -> brightness %d%%", aod_br);
 }
 
 void app_ui_notify_brightness(uint8_t pct)
@@ -386,6 +427,9 @@ void app_ui_set_dark(bool dark)
         home_set_visible(cur == APP_UI_PAGE_AI || cur == APP_UI_PAGE_WALLET);
         router_build_subpage(cur, param, LV_DIR_NONE);
     }
+    if (app_ui_aura_is_active()) {
+        app_ui_aura_set_live_passthrough(cur != APP_UI_PAGE_HOME);
+    }
 }
 
 bool app_ui_is_dark(void) { return s_dark; }
@@ -460,6 +504,7 @@ static void page_animate_in(lv_obj_t *cont, lv_dir_t from)
 static void ai_overlay_stop(void)
 {
     s_ai_enter_pending = false;
+    s_ai_idle_since_ms = 0;
     if (s_ai_overlay_active) {
         s_ai_overlay_active = false;
         bsp_ai_leave();
@@ -469,22 +514,38 @@ static void ai_overlay_stop(void)
     }
 }
 
+static void ai_overlay_stop_now(void)
+{
+    s_ai_enter_pending = false;
+    s_ai_idle_since_ms = 0;
+    if (s_ai_overlay_active) {
+        s_ai_overlay_active = false;
+        bsp_ai_leave();
+    }
+    if (app_ui_aura_is_active()) {
+        app_ui_aura_stop_now();
+    }
+}
+
 static void ai_overlay_pill_tap(void)
 {
-    s_last_activity_ms = lv_tick_get();
+    uint32_t now = lv_tick_get();
+    s_last_activity_ms = now;
+    s_ai_idle_since_ms = 0;
     if (!s_ai_overlay_active) {
         app_ui_aura_dismiss();
         return;
     }
-    bsp_ai_status_t st = {0};
-    bsp_ai_get_status(&st);
-    if (st.state == BSP_AI_STATE_ERROR) {
-        ai_overlay_stop();
-    } else {
+    if (s_ai_enter_pending) {
+        s_ai_enter_pending = false;
         bsp_haptic_play_async(HAP_SELECTION);
         app_ui_aura_pulse_ripple();
-        bsp_ai_toggle_listen();
+        bsp_ai_enter();
+        return;
     }
+    bsp_haptic_play_async(HAP_SELECTION);
+    app_ui_aura_pulse_ripple();
+    bsp_ai_toggle_listen();
 }
 
 void app_ui_start_ai_overlay(bool from_boot)
@@ -496,6 +557,7 @@ void app_ui_start_ai_overlay(bool from_boot)
     s_ai_overlay_active = true;
     s_ai_enter_pending = true; /* Defer network/Opus/NVS startup until 500ms wake sweep completes */
     s_ai_overlay_t0_ms = lv_tick_get();
+    s_ai_idle_since_ms = 0;
     if (from_boot) {
         app_ui_aura_trigger_boot(false);
     } else {
@@ -506,6 +568,7 @@ void app_ui_start_ai_overlay(bool from_boot)
 void app_ui_start_aura_demo(void)
 {
     s_ai_enter_pending = false;
+    s_ai_idle_since_ms = 0;
     if (s_ai_overlay_active) {
         s_ai_overlay_active = false;
         bsp_ai_leave();
@@ -549,8 +612,8 @@ static void ai_overlay_sync_pill(void)
     case BSP_AI_STATE_SPEAKING:   title = "回答中"; break;
     case BSP_AI_STATE_READY:      title = "小智待命"; break;
     case BSP_AI_STATE_ERROR:
-        title = "正在聆听";
-        sub = "离线光晕预览";
+        title = "连接异常";
+        if (!sub[0]) sub = "轻点重试 · 短按退出";
         break;
     default: break;
     }
@@ -560,7 +623,7 @@ static void ai_overlay_sync_pill(void)
 static void router_build_subpage(app_ui_page_t page, const char *param, lv_dir_t from)
 {
     if (page == APP_UI_PAGE_DIAG) {
-        ai_overlay_stop();
+        ai_overlay_stop_now();
         if (s_home_cont) {
             app_ui_pages_cleanup();
             lv_anim_del(s_home_cont, NULL);
@@ -604,10 +667,34 @@ static void router_build_subpage(app_ui_page_t page, const char *param, lv_dir_t
     page_animate_in(cont, from);
 }
 
-static void router_go(app_ui_page_t page, const char *param, lv_dir_t from, bool push)
+static void router_go_ex(app_ui_page_t page, const char *param, lv_dir_t from, bool push, bool preserve_ai)
 {
-    if (page == s_page) return;
-    if ((s_animating || s_nav_animating) && !(page == APP_UI_PAGE_HOME && !push)) return;
+    bool same_page = (page == s_page);
+    if (same_page && page == APP_UI_PAGE_STUB) {
+        const char *want = param ? param : "";
+        same_page = (strcmp(s_stub_param, want) == 0);
+    }
+    if (same_page) {
+        if (preserve_ai && (s_ai_overlay_active || app_ui_aura_is_active())) {
+            app_ui_aura_on_ai_action();
+        }
+        return;
+    }
+
+    if (preserve_ai) {
+        /* AI-driven automation jump must never be silently dropped by an in-flight anim */
+        s_animating = false;
+        s_nav_animating = false;
+        s_nav_commit_pending = false;
+    } else if ((s_animating || s_nav_animating) && !(page == APP_UI_PAGE_HOME && !push)) {
+        return;
+    }
+
+    /* User-driven navigation (or standalone DIAG screen) exits active AI overlay;
+     * AI-driven automation jumps keep the voice session + glowing Aura rim alive! */
+    if ((!preserve_ai || page == APP_UI_PAGE_DIAG) && (s_ai_overlay_active || app_ui_aura_is_active())) {
+        ai_overlay_stop_now();
+    }
 
     wake_from_ambient(false);
 
@@ -616,36 +703,70 @@ static void router_go(app_ui_page_t page, const char *param, lv_dir_t from, bool
         s_nav_stack[0] = APP_UI_PAGE_HOME;
         subpage_leave();
         s_page = APP_UI_PAGE_HOME;
+        s_stub_param[0] = '\0';
         home_set_visible(true);
+        update_cur_page_key(APP_UI_PAGE_HOME, NULL);
+        if (preserve_ai && (s_ai_overlay_active || app_ui_aura_is_active())) {
+            app_ui_aura_set_live_passthrough(false);
+            app_ui_aura_on_ai_action();
+        }
         return;
     }
 
-    if (page == APP_UI_PAGE_STUB && param) {
-        snprintf(s_stub_param, sizeof(s_stub_param), "%s", param);
+    if (page == APP_UI_PAGE_STUB) {
+        snprintf(s_stub_param, sizeof(s_stub_param), "%s", param ? param : "");
         param = s_stub_param;
+    } else {
+        s_stub_param[0] = '\0';
     }
-    if (push && s_nav_depth < NAV_STACK_DEPTH) {
+
+    if (preserve_ai) {
+        /* Keep navigation stack shallow (HOME -> target) so manual back always returns HOME cleanly */
+        s_nav_stack[0] = APP_UI_PAGE_HOME;
+        s_nav_stack[1] = page;
+        s_nav_depth = 2;
+    } else if (push && s_nav_depth < NAV_STACK_DEPTH) {
         s_nav_stack[s_nav_depth++] = page;
     }
 
-    if (page == APP_UI_PAGE_AI) from = LV_DIR_NONE;     /* Siri rim halo + iris bloom */
+    if (page == APP_UI_PAGE_AI) from = LV_DIR_NONE;          /* Siri rim halo + iris bloom */
     else if (page == APP_UI_PAGE_WALLET) from = LV_DIR_NONE; /* cards do staggered spring rise */
 
     subpage_leave();
     home_set_visible(true);
     router_build_subpage(page, param, from);
-    ESP_LOGI(TAG, "Nav -> page %d (depth %d)", (int)page, s_nav_depth);
+    update_cur_page_key(page, param);
+
+    if (preserve_ai && page != APP_UI_PAGE_DIAG && (s_ai_overlay_active || app_ui_aura_is_active())) {
+        app_ui_aura_set_live_passthrough(true);
+        app_ui_aura_on_ai_action();
+    }
+    ESP_LOGI(TAG, "Nav -> page %d [%s] (depth %d, ai=%d)", (int)page, s_cur_page_key, s_nav_depth, (int)preserve_ai);
 }
 
-static void router_pop_now(bool skip_enter)
+static void router_go(app_ui_page_t page, const char *param, lv_dir_t from, bool push)
 {
+    router_go_ex(page, param, from, push, false);
+}
+
+static void router_pop_now_ex(bool skip_enter, bool preserve_ai)
+{
+    if (!preserve_ai && (s_ai_overlay_active || app_ui_aura_is_active())) {
+        ai_overlay_stop_now();
+    }
     if (s_nav_depth <= 2) {
         /* Returning directly to persistent live HOME — ZERO rebuild! */
         s_nav_depth = 1;
         s_nav_stack[0] = APP_UI_PAGE_HOME;
         subpage_leave();
         s_page = APP_UI_PAGE_HOME;
+        s_stub_param[0] = '\0';
         home_set_visible(true);
+        update_cur_page_key(APP_UI_PAGE_HOME, NULL);
+        if (preserve_ai && (s_ai_overlay_active || app_ui_aura_is_active())) {
+            app_ui_aura_set_live_passthrough(false);
+            app_ui_aura_on_ai_action();
+        }
         ESP_LOGI(TAG, "Nav back -> HOME (live underlay)");
         return;
     }
@@ -660,7 +781,17 @@ static void router_pop_now(bool skip_enter)
         lv_obj_set_pos(s_page_cont, 0, 0);
         s_animating = false;
     }
-    ESP_LOGI(TAG, "Nav back -> page %d (depth %d)", (int)prev, s_nav_depth);
+    update_cur_page_key(prev, param);
+    if (preserve_ai && (s_ai_overlay_active || app_ui_aura_is_active())) {
+        app_ui_aura_set_live_passthrough(prev != APP_UI_PAGE_HOME);
+        app_ui_aura_on_ai_action();
+    }
+    ESP_LOGI(TAG, "Nav back -> page %d [%s] (depth %d)", (int)prev, s_cur_page_key, s_nav_depth);
+}
+
+static void router_pop_now(bool skip_enter)
+{
+    router_pop_now_ex(skip_enter, false);
 }
 
 static void overlay_close_ready_cb(lv_anim_t *a)
@@ -865,6 +996,15 @@ static void router_home(void)
     wake_from_ambient(false);
     expand_anim_clear();
 
+    /* First BOOT single-click during Pomodoro alarm silences ringing right away */
+    if (app_ui_focus_is_alarming()) {
+        app_ui_focus_silence_alarm();
+        bsp_haptic_play_async(HAP_TAP);
+        s_last_activity_ms = lv_tick_get();
+        ESP_LOGI(TAG, "BOOT single-click -> silence Pomodoro alarm");
+        return;
+    }
+
     /* If System Liquid Aura (AI overlay or offline demo) is active, BOOT 1x cleanly
      * dismisses it with Phase 5 edge contraction without touching the live page! */
     if (app_ui_aura_is_active() || s_ai_overlay_active) {
@@ -958,6 +1098,9 @@ static void gesture_cb(lv_event_t *e)
         if (s_page == APP_UI_PAGE_HOME && s_home_cont) {
             if (s_g_home_axis == 0 && dist > 10) {
                 hold_ring_clear();
+                if (s_ai_overlay_active || app_ui_aura_is_active()) {
+                    ai_overlay_stop_now();
+                }
                 s_g_home_axis = (adx >= ady) ? 1 : 2;
             }
             if (s_g_home_axis != 0) {
@@ -1203,6 +1346,16 @@ static void poll_hardware_events(void)
             s_last_touch_samples = ts.total_samples;
             s_last_touch_ms = now;
         }
+        /* Manual screen touch outside the floating AI pill hands control back to the user */
+        if (ts.pressed && !s_touch_prev_pressed &&
+            s_ai_overlay_active && !app_ui_aura_is_demo() &&
+            (uint32_t)(now - s_ai_overlay_t0_ms) >= 600U &&
+            !app_ui_aura_point_in_pill((int16_t)ts.x, (int16_t)ts.y)) {
+            ESP_LOGI(TAG, "Manual touch at (%u,%u) outside AI pill -> dismiss Aura",
+                     (unsigned)ts.x, (unsigned)ts.y);
+            ai_overlay_stop();
+        }
+        s_touch_prev_pressed = ts.pressed;
     }
 
     /* 1. IMU: raise-to-wake AOD, back double-tap -> AI, face-down flip Pomodoro */
@@ -1216,16 +1369,22 @@ static void poll_hardware_events(void)
                 s_double_tap_inited = true;
             } else if (imu.double_tap_seq != s_last_double_tap_seq) {
                 s_last_double_tap_seq = imu.double_tap_seq;
-                bool recent_front_touch = ts.pressed || ((uint32_t)(now - s_last_touch_ms) < 420U);
+                bool recent_front_touch = ts.pressed || ((uint32_t)(now - s_last_touch_ms) < 650U);
                 if (!recent_front_touch && !imu.shaking && !imu.face_down && !s_nav_animating) {
                     bsp_wifi_time_status_t wt = {0};
                     bsp_wifi_time_get_status(&wt);
                     if (wt.state != BSP_WIFI_STATE_PORTAL) {
                         if (s_ai_overlay_active) {
                             s_last_activity_ms = now;
+                            s_ai_idle_since_ms = 0;
                             bsp_haptic_play_async(HAP_SELECTION);
                             app_ui_aura_pulse_ripple();
-                            bsp_ai_toggle_listen();
+                            if (s_ai_enter_pending) {
+                                s_ai_enter_pending = false;
+                                bsp_ai_enter();
+                            } else {
+                                bsp_ai_toggle_listen();
+                            }
                             ESP_LOGI(TAG, "Back double-tap -> toggle AI listen / barge-in");
                         } else if (app_ui_aura_is_demo()) {
                             app_ui_aura_dismiss();
@@ -1255,7 +1414,8 @@ static void poll_hardware_events(void)
                     (int32_t)(now - s_flip_cooldown_ms) >= 0) {
                     s_flip_latched = true;
                     s_flip_cooldown_ms = now + 1500;
-                    if (!dice && (s_page == APP_UI_PAGE_FOCUS || app_ui_focus_is_running())) {
+                    if (!dice && (s_page == APP_UI_PAGE_FOCUS || app_ui_focus_is_running() ||
+                                  app_ui_focus_is_alarming())) {
                         s_last_activity_ms = now;
                         app_ui_focus_toggle_from_flip();
                         ESP_LOGI(TAG, "IMU face-down flip -> toggle Pomodoro");
@@ -1291,7 +1451,8 @@ static void poll_hardware_events(void)
                     bsp_wifi_time_status_t wt = {0};
                     bsp_wifi_time_get_status(&wt);
                     if (s_page != APP_UI_PAGE_AI && s_page != APP_UI_PAGE_WALLET &&
-                        s_page != APP_UI_PAGE_DOCK && wt.state != BSP_WIFI_STATE_PORTAL) {
+                        s_page != APP_UI_PAGE_DOCK && !s_ai_overlay_active &&
+                        !app_ui_aura_is_active() && wt.state != BSP_WIFI_STATE_PORTAL) {
                         router_go(APP_UI_PAGE_DOCK, NULL, LV_DIR_NONE, true);
                     }
                     ESP_LOGI(TAG, "P7 CHRG# low -> Magnetic Dock mode");
@@ -1308,30 +1469,44 @@ static void poll_hardware_events(void)
     }
 }
 
-/* ---- Core 0 (AI MCP) -> Core 1 (LVGL) thread-safe UI action queue ---- */
+/* ---- Core 0 (AI MCP) -> Core 1 (LVGL) thread-safe live automation queue ---- */
 typedef enum {
     UI_AI_ACT_NONE = 0,
+    UI_AI_ACT_NAVIGATE,
+    UI_AI_ACT_GO_BACK,
     UI_AI_ACT_BRIGHTNESS,
+    UI_AI_ACT_VOLUME,
     UI_AI_ACT_THEME,
+    UI_AI_ACT_WATCHFACE,
+    UI_AI_ACT_HAPTIC_PRESET,
+    UI_AI_ACT_NFC_CARD,
     UI_AI_ACT_FOCUS_START,
+    UI_AI_ACT_FOCUS_REST,
+    UI_AI_ACT_FOCUS_PAUSE,
     UI_AI_ACT_FOCUS_STOP,
-    UI_AI_ACT_NFC_SHARE,
     UI_AI_ACT_ROLL_DICE,
+    UI_AI_ACT_KNOCK_WOODFISH,
+    UI_AI_ACT_SPIN_RATCHET,
+    UI_AI_ACT_PET_COMPANION,
 } ui_ai_act_type_t;
 
 typedef struct {
     ui_ai_act_type_t type;
     int value;
+    char param[24];
 } ui_ai_act_t;
 
 static QueueHandle_t s_ai_act_q = NULL;
-static ui_ai_act_type_t s_deferred_nav = UI_AI_ACT_NONE;
-static uint32_t s_deferred_nav_deadline_ms = 0;
 
-static void post_ai_act(ui_ai_act_type_t type, int value)
+static void post_ai_act(ui_ai_act_type_t type, int value, const char *param)
 {
     if (!s_ai_act_q) return;
-    ui_ai_act_t act = { .type = type, .value = value };
+    ui_ai_act_t act = {0};
+    act.type = type;
+    act.value = value;
+    if (param && param[0]) {
+        snprintf(act.param, sizeof(act.param), "%s", param);
+    }
     xQueueSend(s_ai_act_q, &act, 0);
 }
 
@@ -1340,22 +1515,60 @@ static bool ai_hook_get_focus(int *rem, bool *rest, bool *paused)
 {
     return app_ui_focus_get_live(rem, rest, paused);
 }
-static void ai_hook_set_brightness(uint8_t pct) { post_ai_act(UI_AI_ACT_BRIGHTNESS, (int)pct); }
-static void ai_hook_set_theme(bool dark)        { post_ai_act(UI_AI_ACT_THEME, dark ? 1 : 0); }
-static void ai_hook_focus_start(int mins)       { post_ai_act(UI_AI_ACT_FOCUS_START, mins); }
-static void ai_hook_focus_stop(void)            { post_ai_act(UI_AI_ACT_FOCUS_STOP, 0); }
-static void ai_hook_nfc_share(void)             { post_ai_act(UI_AI_ACT_NFC_SHARE, 0); }
-static void ai_hook_roll_dice(void)             { post_ai_act(UI_AI_ACT_ROLL_DICE, 0); }
+static const char *ai_hook_get_page(void)       { return s_cur_page_key; }
+static const char *ai_hook_get_watchface(void)  { return app_ui_pages_get_face_name(); }
+static unsigned ai_hook_get_woodfish_cnt(void)  { return app_ui_pages_woodfish_get_count(); }
 
-static void execute_deferred_nav(ui_ai_act_type_t nav)
+static void ai_hook_navigate(const char *key)   { post_ai_act(UI_AI_ACT_NAVIGATE, 0, key); }
+static void ai_hook_go_back(bool to_home)       { post_ai_act(UI_AI_ACT_GO_BACK, to_home ? 1 : 0, NULL); }
+static void ai_hook_set_brightness(uint8_t pct) { post_ai_act(UI_AI_ACT_BRIGHTNESS, (int)pct, NULL); }
+static void ai_hook_set_volume(uint8_t pct)     { post_ai_act(UI_AI_ACT_VOLUME, (int)pct, NULL); }
+static void ai_hook_set_theme(bool dark)        { post_ai_act(UI_AI_ACT_THEME, dark ? 1 : 0, NULL); }
+static void ai_hook_set_watchface(int idx)      { post_ai_act(UI_AI_ACT_WATCHFACE, idx, NULL); }
+static void ai_hook_set_haptic(int idx)         { post_ai_act(UI_AI_ACT_HAPTIC_PRESET, idx, NULL); }
+static void ai_hook_nfc_card(int card_idx)      { post_ai_act(UI_AI_ACT_NFC_CARD, card_idx, NULL); }
+static void ai_hook_focus_start(int mins)       { post_ai_act(UI_AI_ACT_FOCUS_START, mins, NULL); }
+static void ai_hook_focus_rest(int mins)        { post_ai_act(UI_AI_ACT_FOCUS_REST, mins, NULL); }
+static void ai_hook_focus_pause(bool pause)     { post_ai_act(UI_AI_ACT_FOCUS_PAUSE, pause ? 1 : 0, NULL); }
+static void ai_hook_focus_stop(void)            { post_ai_act(UI_AI_ACT_FOCUS_STOP, 0, NULL); }
+static void ai_hook_roll_dice(void)             { post_ai_act(UI_AI_ACT_ROLL_DICE, 0, NULL); }
+static void ai_hook_knock_woodfish(int count)   { post_ai_act(UI_AI_ACT_KNOCK_WOODFISH, count, NULL); }
+static void ai_hook_spin_ratchet(int mode)      { post_ai_act(UI_AI_ACT_SPIN_RATCHET, mode, NULL); }
+static void ai_hook_pet_companion(void)         { post_ai_act(UI_AI_ACT_PET_COMPANION, 0, NULL); }
+
+static void ai_jump_to(app_ui_page_t page, const char *param)
 {
-    if (nav == UI_AI_ACT_NFC_SHARE) {
-        app_ui_wallet_set_initial_card(2);
-        app_ui_nav_go(APP_UI_PAGE_WALLET, NULL);
-    } else if (nav == UI_AI_ACT_ROLL_DICE) {
-        app_ui_nav_go(APP_UI_PAGE_STUB, "骰子");
-        app_ui_pages_dice_roll_now();
-    }
+    expand_anim_clear();
+    lv_dir_t from = (page == APP_UI_PAGE_HOME || page == APP_UI_PAGE_WALLET ||
+                     page == APP_UI_PAGE_EDIT || page == APP_UI_PAGE_DOCK)
+                    ? LV_DIR_NONE : LV_DIR_RIGHT;
+    if (page == APP_UI_PAGE_QUICK) from = LV_DIR_TOP;
+    else if (page == APP_UI_PAGE_LAUNCHER) from = LV_DIR_BOTTOM;
+    router_go_ex(page, param, from, true, true);
+}
+
+static bool ai_resolve_page_key(const char *key, app_ui_page_t *out_page, const char **out_param)
+{
+    if (!key || !key[0]) return false;
+    *out_param = NULL;
+    if (strcmp(key, "home") == 0)     { *out_page = APP_UI_PAGE_HOME; return true; }
+    if (strcmp(key, "quick") == 0)    { *out_page = APP_UI_PAGE_QUICK; return true; }
+    if (strcmp(key, "launcher") == 0) { *out_page = APP_UI_PAGE_LAUNCHER; return true; }
+    if (strcmp(key, "wallet") == 0)   { *out_page = APP_UI_PAGE_WALLET; return true; }
+    if (strcmp(key, "focus") == 0)    { *out_page = APP_UI_PAGE_FOCUS; return true; }
+    if (strcmp(key, "edit") == 0)     { *out_page = APP_UI_PAGE_EDIT; return true; }
+    if (strcmp(key, "settings") == 0) { *out_page = APP_UI_PAGE_SETTINGS; return true; }
+    if (strcmp(key, "wifi") == 0)     { *out_page = APP_UI_PAGE_WIFI; return true; }
+    if (strcmp(key, "glance") == 0)   { *out_page = APP_UI_PAGE_GLANCE; return true; }
+    if (strcmp(key, "dock") == 0)     { *out_page = APP_UI_PAGE_DOCK; return true; }
+    if (strcmp(key, "diag") == 0)     { *out_page = APP_UI_PAGE_DIAG; return true; }
+    if (strcmp(key, "dice") == 0)     { *out_page = APP_UI_PAGE_STUB; *out_param = "骰子"; return true; }
+    if (strcmp(key, "woodfish") == 0) { *out_page = APP_UI_PAGE_STUB; *out_param = "木鱼"; return true; }
+    if (strcmp(key, "ratchet") == 0)  { *out_page = APP_UI_PAGE_STUB; *out_param = "棘轮"; return true; }
+    if (strcmp(key, "pet") == 0)      { *out_page = APP_UI_PAGE_STUB; *out_param = "电子宠物"; return true; }
+    if (strcmp(key, "haptic") == 0)   { *out_page = APP_UI_PAGE_STUB; *out_param = "触觉反馈"; return true; }
+    if (strcmp(key, "about") == 0)    { *out_page = APP_UI_PAGE_STUB; *out_param = "关于设备"; return true; }
+    return false;
 }
 
 static void drain_ai_actions(void)
@@ -1364,42 +1577,90 @@ static void drain_ai_actions(void)
     ui_ai_act_t act;
     while (xQueueReceive(s_ai_act_q, &act, 0) == pdTRUE) {
         s_last_activity_ms = lv_tick_get();
+        s_ai_idle_since_ms = 0;
         wake_from_ambient(false);
         switch (act.type) {
+        case UI_AI_ACT_NAVIGATE: {
+            app_ui_page_t target = APP_UI_PAGE_HOME;
+            const char *param = NULL;
+            if (ai_resolve_page_key(act.param, &target, &param)) {
+                ai_jump_to(target, param);
+            }
+            break;
+        }
+        case UI_AI_ACT_GO_BACK:
+            if (act.value != 0) {
+                ai_jump_to(APP_UI_PAGE_HOME, NULL);
+            } else {
+                router_pop_now_ex(false, true);
+            }
+            break;
         case UI_AI_ACT_BRIGHTNESS:
-            app_ui_notify_brightness((uint8_t)act.value);
+            ai_jump_to(APP_UI_PAGE_QUICK, NULL);
+            app_ui_pages_quick_animate_brightness(act.value);
+            break;
+        case UI_AI_ACT_VOLUME:
+            ai_jump_to(APP_UI_PAGE_QUICK, NULL);
+            app_ui_pages_quick_animate_volume(act.value);
             break;
         case UI_AI_ACT_THEME:
             app_ui_set_dark(act.value != 0);
+            if (app_ui_aura_is_active()) {
+                app_ui_aura_invalidate_bg();
+                app_ui_aura_on_ai_action();
+            }
+            break;
+        case UI_AI_ACT_WATCHFACE:
+            app_ui_pages_set_face(act.value);
+            ai_jump_to(APP_UI_PAGE_HOME, NULL);
+            if (app_ui_aura_is_active()) {
+                app_ui_aura_invalidate_bg();
+                app_ui_aura_on_ai_action();
+            }
+            break;
+        case UI_AI_ACT_HAPTIC_PRESET:
+            ai_jump_to(APP_UI_PAGE_STUB, "触觉反馈");
+            app_ui_pages_haptic_set_preset(act.value);
+            break;
+        case UI_AI_ACT_NFC_CARD:
+            app_ui_wallet_select_card(act.value);
+            ai_jump_to(APP_UI_PAGE_WALLET, NULL);
             break;
         case UI_AI_ACT_FOCUS_START:
+            ai_jump_to(APP_UI_PAGE_FOCUS, NULL);
             app_ui_focus_start_minutes(act.value);
             break;
+        case UI_AI_ACT_FOCUS_REST:
+            ai_jump_to(APP_UI_PAGE_FOCUS, NULL);
+            app_ui_focus_start_rest(act.value);
+            break;
+        case UI_AI_ACT_FOCUS_PAUSE:
+            ai_jump_to(APP_UI_PAGE_FOCUS, NULL);
+            if (act.value) app_ui_focus_pause();
+            else           app_ui_focus_resume();
+            break;
         case UI_AI_ACT_FOCUS_STOP:
+            ai_jump_to(APP_UI_PAGE_FOCUS, NULL);
             app_ui_focus_stop();
             break;
-        case UI_AI_ACT_NFC_SHARE:
         case UI_AI_ACT_ROLL_DICE:
-            /* Wait cleanly for XiaoZhi TTS confirmation to finish before switching pages */
-            s_deferred_nav = act.type;
-            s_deferred_nav_deadline_ms = lv_tick_get() + 3800;
+            ai_jump_to(APP_UI_PAGE_STUB, "骰子");
+            app_ui_pages_dice_roll_now();
+            break;
+        case UI_AI_ACT_KNOCK_WOODFISH:
+            ai_jump_to(APP_UI_PAGE_STUB, "木鱼");
+            app_ui_pages_woodfish_knock(act.value);
+            break;
+        case UI_AI_ACT_SPIN_RATCHET:
+            ai_jump_to(APP_UI_PAGE_STUB, "棘轮");
+            app_ui_pages_ratchet_spin(act.value, 1);
+            break;
+        case UI_AI_ACT_PET_COMPANION:
+            ai_jump_to(APP_UI_PAGE_STUB, "电子宠物");
+            app_ui_pages_pet_stroke();
             break;
         default:
             break;
-        }
-    }
-
-    if (s_deferred_nav != UI_AI_ACT_NONE) {
-        bsp_ai_status_t st = {0};
-        bsp_ai_get_status(&st);
-        uint32_t now = lv_tick_get();
-        bool tts_busy = ((s_page == APP_UI_PAGE_AI || s_ai_overlay_active) &&
-                         (st.state == BSP_AI_STATE_SPEAKING || st.state == BSP_AI_STATE_THINKING));
-        if (!tts_busy || (int32_t)(now - s_deferred_nav_deadline_ms) >= 0) {
-            ui_ai_act_type_t nav = s_deferred_nav;
-            s_deferred_nav = UI_AI_ACT_NONE;
-            ai_overlay_stop();
-            execute_deferred_nav(nav);
         }
     }
 }
@@ -1411,7 +1672,6 @@ static void tick_cb(lv_timer_t *t)
     (void)t;
     if (s_home_requested) {
         s_home_requested = false;
-        s_deferred_nav = UI_AI_ACT_NONE;
         router_home();
         return;
     }
@@ -1420,6 +1680,7 @@ static void tick_cb(lv_timer_t *t)
         s_wallet_requested = false;
         s_last_activity_ms = lv_tick_get();
         wake_from_ambient(false);
+        ai_overlay_stop_now();
         if (s_page == APP_UI_PAGE_WALLET) {
             app_ui_pages_wallet_quick_switch();
         } else if (s_page != APP_UI_PAGE_DIAG) {
@@ -1447,16 +1708,45 @@ static void tick_cb(lv_timer_t *t)
     }
 
     /* Living device idle state machine */
-    if ((s_page == APP_UI_PAGE_AI && bsp_ai_is_active()) || app_ui_aura_is_active()) {
-        s_last_activity_ms = lv_tick_get();
-    }
+    uint32_t now = lv_tick_get();
     ai_overlay_sync_pill();
-    uint32_t idle = lv_tick_get() - s_last_activity_ms;
+    if (s_ai_overlay_active && !app_ui_aura_is_demo()) {
+        bsp_ai_status_t ast = {0};
+        bsp_ai_get_status(&ast);
+        bool keep_awake = s_ai_enter_pending || bsp_ai_is_active() ||
+                          ast.state == BSP_AI_STATE_ACTIVATING;
+        if (keep_awake) {
+            s_last_activity_ms = now;
+            s_ai_idle_since_ms = 0;
+        } else {
+            /* Auto-dismiss idle overlay (after server goodbye or error) so AMOLED can enter AOD & restore SFX */
+            if (s_ai_idle_since_ms == 0) {
+                s_ai_idle_since_ms = now;
+            } else if ((uint32_t)(now - s_ai_idle_since_ms) >= 10000U) {
+                ESP_LOGI(TAG, "AI overlay idle timeout (state=%d) -> auto dismiss", (int)ast.state);
+                ai_overlay_stop();
+            }
+        }
+    } else if ((s_page == APP_UI_PAGE_AI && bsp_ai_is_active()) || app_ui_aura_is_demo()) {
+        s_last_activity_ms = now;
+    }
+    if (app_ui_focus_is_alarming()) {
+        s_last_activity_ms = now;
+    }
+    uint32_t idle = now - s_last_activity_ms;
     if (s_page == APP_UI_PAGE_HOME && !s_ambient && !app_ui_aura_is_active() && idle >= AOD_IDLE_MS) {
         enter_ambient();
+    } else if (s_page == APP_UI_PAGE_FOCUS && !s_ambient &&
+               app_ui_focus_is_running() && !app_ui_focus_is_alarming() &&
+               !app_ui_aura_is_active() && idle >= FOCUS_AUTO_AOD_IDLE_MS) {
+        /* Smoothly settle an actively running Pomodoro into Home AOD with outer bezel progress ring */
+        router_go(APP_UI_PAGE_HOME, NULL, LV_DIR_NONE, false);
+        enter_ambient();
+        ESP_LOGI(TAG, "Pomodoro running 20s idle -> settle into Home AOD progress ring");
     } else if (s_page != APP_UI_PAGE_HOME && s_page != APP_UI_PAGE_DIAG &&
                s_page != APP_UI_PAGE_DOCK && idle >= AUTO_HOME_IDLE_MS &&
-               !app_ui_focus_is_running() && !app_ui_aura_is_active() &&
+               !app_ui_focus_is_running() && !app_ui_focus_is_alarming() &&
+               !app_ui_aura_is_active() &&
                !(s_page == APP_UI_PAGE_AI && bsp_ai_is_active())) {
         bsp_wifi_time_status_t wt = {0};
         bsp_wifi_time_get_status(&wt);
@@ -1468,6 +1758,20 @@ static void tick_cb(lv_timer_t *t)
     /* Keep HOME watch face ticked even when dimmed behind overlays/sub-pages */
     if (s_home_cont && s_page != APP_UI_PAGE_DIAG) {
         app_ui_pages_tick(APP_UI_PAGE_HOME);
+    }
+    if (app_ui_focus_consume_just_finished()) {
+        s_last_activity_ms = now;
+        wake_from_ambient(false);
+        if (s_page != APP_UI_PAGE_FOCUS && s_page != APP_UI_PAGE_DIAG) {
+            bsp_wifi_time_status_t wt = {0};
+            bsp_wifi_time_get_status(&wt);
+            if (wt.state != BSP_WIFI_STATE_PORTAL) {
+                s_animating = false;
+                s_nav_animating = false;
+                router_go(APP_UI_PAGE_FOCUS, NULL, LV_DIR_NONE, true);
+            }
+        }
+        ESP_LOGI(TAG, "Pomodoro finished -> wake & popup Focus Done screen");
     }
     if (s_page != APP_UI_PAGE_HOME && s_page != APP_UI_PAGE_DIAG) {
         app_ui_pages_tick(s_page);
@@ -1495,6 +1799,7 @@ void app_ui_create(void)
     s_nav_depth = 1;
     s_nav_stack[0] = APP_UI_PAGE_HOME;
     s_page = APP_UI_PAGE_HOME;
+    update_cur_page_key(APP_UI_PAGE_HOME, NULL);
     build_home_container();
     app_ui_aura_init();
 
@@ -1502,17 +1807,30 @@ void app_ui_create(void)
     bsp_imu_set_polling(true);
 
     if (!s_ai_act_q) {
-        s_ai_act_q = xQueueCreate(8, sizeof(ui_ai_act_t));
+        s_ai_act_q = xQueueCreate(12, sizeof(ui_ai_act_t));
     }
     const bsp_ai_app_hooks_t ai_hooks = {
         .get_dark_theme = ai_hook_get_dark,
         .get_focus_state = ai_hook_get_focus,
+        .get_current_page = ai_hook_get_page,
+        .get_watchface_name = ai_hook_get_watchface,
+        .get_woodfish_count = ai_hook_get_woodfish_cnt,
+        .on_navigate = ai_hook_navigate,
+        .on_go_back = ai_hook_go_back,
         .on_set_brightness = ai_hook_set_brightness,
+        .on_set_volume = ai_hook_set_volume,
         .on_set_theme = ai_hook_set_theme,
+        .on_set_watchface = ai_hook_set_watchface,
+        .on_set_haptic_preset = ai_hook_set_haptic,
+        .on_nfc_select_card = ai_hook_nfc_card,
         .on_focus_start = ai_hook_focus_start,
+        .on_focus_rest = ai_hook_focus_rest,
+        .on_focus_pause = ai_hook_focus_pause,
         .on_focus_stop = ai_hook_focus_stop,
-        .on_nfc_start_share = ai_hook_nfc_share,
         .on_roll_dice = ai_hook_roll_dice,
+        .on_knock_woodfish = ai_hook_knock_woodfish,
+        .on_spin_ratchet = ai_hook_spin_ratchet,
+        .on_pet_companion = ai_hook_pet_companion,
     };
     bsp_ai_register_app_hooks(&ai_hooks);
 

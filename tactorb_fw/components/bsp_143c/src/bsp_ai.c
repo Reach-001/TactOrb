@@ -80,6 +80,7 @@ static volatile bool s_tts_streaming = false;
 static volatile bool s_dl_playing = false;
 static volatile bool s_audio_tasks_run = false;
 static volatile uint32_t s_play_gen = 1;
+static volatile uint32_t s_session_gen = 0;
 
 static QueueHandle_t s_cmd_q = NULL;
 static QueueHandle_t s_dl_q = NULL;
@@ -102,6 +103,15 @@ static EXT_RAM_BSS_ATTR uint8_t s_ul_opus[AI_OPUS_MAX_BYTES];
 static EXT_RAM_BSS_ATTR int16_t s_dl_pcm[AI_DOWNLINK_MAX_SAMPLES];
 
 /* ================= Status Helpers ================= */
+
+static bsp_ai_state_t get_state_locked(void)
+{
+    bsp_ai_state_t st;
+    portENTER_CRITICAL(&s_st_lock);
+    st = s_st.state;
+    portEXIT_CRITICAL(&s_st_lock);
+    return st;
+}
 
 static void set_state_text(bsp_ai_state_t st, const char *subtitle, const char *err)
 {
@@ -227,7 +237,133 @@ static esp_err_t save_direct_ws_to_keystore(const char *ws_url)
     return err;
 }
 
-/* ================= 10 TactOrb Hardware MCP Tools ================= */
+/* ================= 17 TactOrb Live App Automation MCP Tools ================= */
+
+static bool str_contains_ci(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static const char *normalize_page_key(const char *raw)
+{
+    if (!raw || !raw[0]) return NULL;
+    if (str_contains_ci(raw, "home") || str_contains_ci(raw, "主表盘") ||
+        str_contains_ci(raw, "主页") || str_contains_ci(raw, "首页") ||
+        str_contains_ci(raw, "桌面")) return "home";
+    if (str_contains_ci(raw, "quick") || str_contains_ci(raw, "control") ||
+        str_contains_ci(raw, "控制中心") || str_contains_ci(raw, "快捷")) return "quick";
+    if (str_contains_ci(raw, "launcher") || str_contains_ci(raw, "apps") ||
+        str_contains_ci(raw, "应用中心") || str_contains_ci(raw, "应用") ||
+        str_contains_ci(raw, "菜单")) return "launcher";
+    if (str_contains_ci(raw, "wallet") || str_contains_ci(raw, "nfc") ||
+        str_contains_ci(raw, "card") || str_contains_ci(raw, "卡包") ||
+        str_contains_ci(raw, "门禁")) return "wallet";
+    if (str_contains_ci(raw, "focus") || str_contains_ci(raw, "pomodoro") ||
+        str_contains_ci(raw, "timer") || str_contains_ci(raw, "番茄") ||
+        str_contains_ci(raw, "专注")) return "focus";
+    if (str_contains_ci(raw, "edit") || str_contains_ci(raw, "watchface") ||
+        str_contains_ci(raw, "表盘编辑") || str_contains_ci(raw, "换表盘")) return "edit";
+    if (str_contains_ci(raw, "haptic") || str_contains_ci(raw, "vibrat") ||
+        str_contains_ci(raw, "触觉") || str_contains_ci(raw, "震动")) return "haptic";
+    if (str_contains_ci(raw, "setting") || str_contains_ci(raw, "设置")) return "settings";
+    if (str_contains_ci(raw, "wifi") || str_contains_ci(raw, "wi-fi") ||
+        str_contains_ci(raw, "配网") || str_contains_ci(raw, "网络")) return "wifi";
+    if (str_contains_ci(raw, "glance") || str_contains_ci(raw, "overview") ||
+        str_contains_ci(raw, "概览") || str_contains_ci(raw, "今日")) return "glance";
+    if (str_contains_ci(raw, "dock") || str_contains_ci(raw, "底座")) return "dock";
+    if (str_contains_ci(raw, "dice") || str_contains_ci(raw, "骰子") ||
+        str_contains_ci(raw, "筛子") || str_contains_ci(raw, "色子") ||
+        str_contains_ci(raw, "shaizi") || str_contains_ci(raw, "touzi") ||
+        str_contains_ci(raw, "摇骰") || str_contains_ci(raw, "摇筛") ||
+        str_contains_ci(raw, "掷")) return "dice";
+    if (str_contains_ci(raw, "wood") || str_contains_ci(raw, "fish") ||
+        str_contains_ci(raw, "木鱼") || str_contains_ci(raw, "功德") ||
+        str_contains_ci(raw, "muyu") || str_contains_ci(raw, "敲")) return "woodfish";
+    if (str_contains_ci(raw, "ratchet") || str_contains_ci(raw, "dial") ||
+        str_contains_ci(raw, "fidget") || str_contains_ci(raw, "棘轮") ||
+        str_contains_ci(raw, "转盘") || str_contains_ci(raw, "解压")) return "ratchet";
+    if (str_contains_ci(raw, "pet") || str_contains_ci(raw, "宠物") ||
+        str_contains_ci(raw, "撸猫") || str_contains_ci(raw, "小宠")) return "pet";
+    if (str_contains_ci(raw, "about") || str_contains_ci(raw, "关于")) return "about";
+    if (str_contains_ci(raw, "diag") || str_contains_ci(raw, "诊断")) return "diag";
+    return NULL;
+}
+
+static int parse_watchface_idx(const char *raw)
+{
+    if (!raw || !raw[0]) return -1;
+    if (strcmp(raw, "0") == 0 || str_contains_ci(raw, "orbit") ||
+        str_contains_ci(raw, "精密") || str_contains_ci(raw, "刻度")) return 0;
+    if (strcmp(raw, "1") == 0 || str_contains_ci(raw, "analog") ||
+        str_contains_ci(raw, "经典") || str_contains_ci(raw, "指针")) return 1;
+    if (strcmp(raw, "2") == 0 || str_contains_ci(raw, "split") ||
+        str_contains_ci(raw, "minimal") || str_contains_ci(raw, "极简") ||
+        str_contains_ci(raw, "大字")) return 2;
+    return -1;
+}
+
+static int parse_haptic_preset(const char *raw)
+{
+    if (!raw || !raw[0]) return 1;
+    if (strcmp(raw, "0") == 0 || str_contains_ci(raw, "soft") ||
+        str_contains_ci(raw, "light") || str_contains_ci(raw, "low") ||
+        str_contains_ci(raw, "轻柔") || str_contains_ci(raw, "弱")) return 0;
+    if (strcmp(raw, "1") == 0 || str_contains_ci(raw, "standard") ||
+        str_contains_ci(raw, "medium") || str_contains_ci(raw, "normal") ||
+        str_contains_ci(raw, "标准") || str_contains_ci(raw, "中")) return 1;
+    if (strcmp(raw, "2") == 0 || str_contains_ci(raw, "strong") ||
+        str_contains_ci(raw, "high") || str_contains_ci(raw, "heavy") ||
+        str_contains_ci(raw, "强劲") || str_contains_ci(raw, "强")) return 2;
+    return -1;
+}
+
+static int parse_ratchet_mode(const char *raw)
+{
+    if (!raw || !raw[0] || str_contains_ci(raw, "keep") || str_contains_ci(raw, "保持")) return -1;
+    if (strcmp(raw, "0") == 0 || str_contains_ci(raw, "aperture") ||
+        str_contains_ci(raw, "camera") || str_contains_ci(raw, "相机") ||
+        str_contains_ci(raw, "光圈")) return 0;
+    if (strcmp(raw, "1") == 0 || str_contains_ci(raw, "crown") ||
+        str_contains_ci(raw, "watch") || str_contains_ci(raw, "瑞士") ||
+        str_contains_ci(raw, "表冠")) return 1;
+    if (strcmp(raw, "2") == 0 || str_contains_ci(raw, "lock") ||
+        str_contains_ci(raw, "heavy") || str_contains_ci(raw, "机械") ||
+        str_contains_ci(raw, "重锁")) return 2;
+    return -1;
+}
+
+static const char *page_key_to_cn(const char *key)
+{
+    if (!key) return "主表盘";
+    if (strcmp(key, "home") == 0)     return "主表盘";
+    if (strcmp(key, "quick") == 0)    return "控制中心";
+    if (strcmp(key, "launcher") == 0) return "应用中心";
+    if (strcmp(key, "wallet") == 0)   return "卡包";
+    if (strcmp(key, "focus") == 0)    return "番茄钟";
+    if (strcmp(key, "edit") == 0)     return "表盘编辑";
+    if (strcmp(key, "settings") == 0) return "设置";
+    if (strcmp(key, "wifi") == 0)     return "配网";
+    if (strcmp(key, "glance") == 0)   return "今日概览";
+    if (strcmp(key, "dock") == 0)     return "底座";
+    if (strcmp(key, "dice") == 0)     return "骰子";
+    if (strcmp(key, "woodfish") == 0) return "木鱼";
+    if (strcmp(key, "ratchet") == 0)  return "棘轮";
+    if (strcmp(key, "pet") == 0)      return "电子宠物";
+    if (strcmp(key, "haptic") == 0)   return "触觉设置";
+    if (strcmp(key, "about") == 0)    return "关于设备";
+    if (strcmp(key, "diag") == 0)     return "硬件诊断";
+    return "主表盘";
+}
 
 static esp_mcp_value_t mcp_device_get_status(const esp_mcp_property_list_t *props)
 {
@@ -240,30 +376,106 @@ static esp_mcp_value_t mcp_device_get_status(const esp_mcp_property_list_t *prop
     bsp_audio_get_status(&au);
     bsp_nfc_status_t nfc = {0};
     bsp_nfc_get_status(&nfc);
+    bsp_haptic_status_t hap = {0};
+    bsp_haptic_get_status(&hap);
+    bsp_wifi_time_status_t wt = {0};
+    bsp_wifi_time_get_status(&wt);
 
-    const char *nfc_str = (nfc.mode == BSP_NFC_MODE_CARD2) ? "card2" :
-                          (nfc.mode == BSP_NFC_MODE_CARD1) ? "card1" :
-                          (nfc.mode == BSP_NFC_MODE_CE)    ? "share_ce" : "idle";
+    const char *nfc_str = (nfc.mode == BSP_NFC_MODE_CARD2) ? "2号门禁卡" :
+                          (nfc.mode == BSP_NFC_MODE_CARD1) ? "1号门禁卡" :
+                          (nfc.mode == BSP_NFC_MODE_CE)    ? "碰一碰分享" : "空闲";
+    const char *hap_str = (!hap.ready) ? "关闭" :
+                          (hap.gain_pct <= 48) ? "轻柔" :
+                          (hap.gain_pct <= 74) ? "标准" : "强劲";
+    const char *wifi_str = (wt.state == BSP_WIFI_STATE_CONNECTED) ? "已连接" :
+                           (wt.state == BSP_WIFI_STATE_PORTAL) ? "配网中" :
+                           (wt.state == BSP_WIFI_STATE_CONNECTING) ? "连接中" : "未连接";
     bool dark = s_hooks.get_dark_theme ? s_hooks.get_dark_theme() : true;
+    const char *cur_page = s_hooks.get_current_page ? s_hooks.get_current_page() : "home";
+    const char *face_name = s_hooks.get_watchface_name ? s_hooks.get_watchface_name() : "精密刻度";
+    unsigned merit = s_hooks.get_woodfish_count ? s_hooks.get_woodfish_count() : 0;
     int focus_sec = 0;
     bool focus_rest = false, focus_paused = false;
     bool focus_active = s_hooks.get_focus_state ?
                         s_hooks.get_focus_state(&focus_sec, &focus_rest, &focus_paused) : false;
 
-    char buf[320];
+    char focus_buf[80];
+    if (focus_active) {
+        snprintf(focus_buf, sizeof(focus_buf), "%s中剩余%d分%d秒%s",
+                 focus_rest ? "休息" : "专注", focus_sec / 60, focus_sec % 60,
+                 focus_paused ? "（已暂停）" : "");
+    } else {
+        snprintf(focus_buf, sizeof(focus_buf), "未运行");
+    }
+
+    char buf[512];
     snprintf(buf, sizeof(buf),
-             "{\"battery_pct\":%u,\"battery_mv\":%u,\"charging\":%s,\"usb\":%s,"
-             "\"brightness\":%u,\"volume\":%u,\"theme\":\"%s\","
-             "\"nfc_mode\":\"%s\",\"focus_active\":%s,\"focus_remain_sec\":%d}",
-             (unsigned)bat.percent, (unsigned)bat.voltage_mv,
-             (bat.charging || (io.ready && io.mag_charging)) ? "true" : "false",
-             bat.charging ? "true" : "false",
+             "设备状态：当前页面%s，表盘%s，电量%u%%（%s），亮度%u%%，音量%u%%，%s主题，"
+             "震动强度%s，网络%s，门禁卡%s，番茄钟%s，木鱼累计功德%u。"
+             "请直接用自然中文口语回答，不要念出英文或符号。",
+             page_key_to_cn(cur_page),
+             face_name ? face_name : "精密刻度",
+             (unsigned)bat.percent,
+             (bat.charging || (io.ready && io.mag_charging)) ? "充电中" : "未充电",
              (unsigned)bsp_display_get_brightness(), (unsigned)au.volume,
-             dark ? "dark" : "light",
-             nfc_str,
-             focus_active ? "true" : "false", focus_sec);
+             dark ? "深色" : "浅色",
+             hap_str, wifi_str, nfc_str, focus_buf, merit);
     ESP_LOGI(TAG, "MCP get_status -> %s", buf);
     return esp_mcp_value_create_string(buf);
+}
+
+static esp_mcp_value_t mcp_ui_navigate(const esp_mcp_property_list_t *props)
+{
+    const char *raw = esp_mcp_property_list_get_property_string(props, "page");
+    const char *key = normalize_page_key(raw);
+    if (!key) {
+        return esp_mcp_value_create_string("未识别该页面，请改用主表盘、控制中心、卡包、番茄钟、设置、骰子、木鱼、棘轮或电子宠物。");
+    }
+    /* Defense-in-depth: if the LLM uses ui.navigate for interactive toys (e.g. dice/woodfish/ratchet/pet),
+     * automatically trigger the live animation so the screen comes alive instead of sitting idle. */
+    if (strcmp(key, "dice") == 0 && s_hooks.on_roll_dice) {
+        s_hooks.on_roll_dice();
+        bsp_haptic_play_async(HAP_IMPACT);
+        ESP_LOGI(TAG, "MCP ui.navigate(%s) -> auto roll_dice", raw ? raw : "dice");
+        return esp_mcp_value_create_string("已打开骰子并在屏幕上开始摇动，请用简短自然中文提醒用户看屏幕结果，不要编造点数，不要念英文。");
+    }
+    if (strcmp(key, "woodfish") == 0 && s_hooks.on_knock_woodfish) {
+        int cnt = (raw && (str_contains_ci(raw, "敲") || str_contains_ci(raw, "功德") ||
+                           str_contains_ci(raw, "knock"))) ? 3 : 1;
+        s_hooks.on_knock_woodfish(cnt);
+        unsigned before = s_hooks.get_woodfish_count ? s_hooks.get_woodfish_count() : 0;
+        char buf[192];
+        snprintf(buf, sizeof(buf), "已打开木鱼并敲击%d下，累计功德%u。请用简短自然中文回复，不要念英文或符号。",
+                 cnt, before + (unsigned)cnt);
+        ESP_LOGI(TAG, "MCP ui.navigate(%s) -> auto knock_woodfish(%d)", raw ? raw : "woodfish", cnt);
+        return esp_mcp_value_create_string(buf);
+    }
+    if (strcmp(key, "ratchet") == 0 && s_hooks.on_spin_ratchet) {
+        s_hooks.on_spin_ratchet(-1);
+        ESP_LOGI(TAG, "MCP ui.navigate(%s) -> auto spin_ratchet", raw ? raw : "ratchet");
+        return esp_mcp_value_create_string("已打开棘轮并开始旋转。请用简短自然中文回复，不要念英文或符号。");
+    }
+    if (strcmp(key, "pet") == 0 && s_hooks.on_pet_companion) {
+        s_hooks.on_pet_companion();
+        ESP_LOGI(TAG, "MCP ui.navigate(%s) -> auto pet_companion", raw ? raw : "pet");
+        return esp_mcp_value_create_string("已打开电子宠物并抚摸了它，它正开心得呼噜呼噜的。请用简短自然中文回复，不要念英文或符号。");
+    }
+    if (s_hooks.on_navigate) s_hooks.on_navigate(key);
+    bsp_haptic_play_async(HAP_SELECTION);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "已打开%s页面。请用简短自然中文回复，不要念英文或符号。", page_key_to_cn(key));
+    ESP_LOGI(TAG, "MCP ui.navigate -> %s (raw=%s)", key, raw ? raw : "");
+    return esp_mcp_value_create_string(buf);
+}
+
+static esp_mcp_value_t mcp_ui_go_back(const esp_mcp_property_list_t *props)
+{
+    bool to_home = esp_mcp_property_list_get_property_bool(props, "home");
+    if (s_hooks.on_go_back) s_hooks.on_go_back(to_home);
+    bsp_haptic_play_async(HAP_SELECTION);
+    ESP_LOGI(TAG, "MCP ui.go_back -> home=%d", (int)to_home);
+    return esp_mcp_value_create_string(to_home ? "已返回主表盘。请用简短自然中文回复。"
+                                               : "已返回上一页。请用简短自然中文回复。");
 }
 
 static esp_mcp_value_t mcp_device_set_brightness(const esp_mcp_property_list_t *props)
@@ -271,12 +483,16 @@ static esp_mcp_value_t mcp_device_set_brightness(const esp_mcp_property_list_t *
     int lvl = esp_mcp_property_list_get_property_int(props, "level");
     if (lvl < 10) lvl = 10;
     if (lvl > 100) lvl = 100;
-    bsp_display_set_brightness((uint8_t)lvl);
-    if (s_hooks.on_set_brightness) s_hooks.on_set_brightness((uint8_t)lvl);
+    if (s_hooks.on_set_brightness) {
+        /* Let Core 1 jump to Control Center and smoothly animate both arc & hardware brightness */
+        s_hooks.on_set_brightness((uint8_t)lvl);
+    } else {
+        bsp_display_set_brightness((uint8_t)lvl);
+    }
     bsp_haptic_play_async(HAP_SELECTION);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"ok\":true,\"brightness\":%d}", lvl);
-    ESP_LOGI(TAG, "MCP set_brightness -> %d%%", lvl);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "已打开控制中心并将屏幕亮度调至%d%%。请用简短自然中文回复，不要念英文或符号。", lvl);
+    ESP_LOGI(TAG, "MCP set_brightness -> %d%% (open quick)", lvl);
     return esp_mcp_value_create_string(buf);
 }
 
@@ -285,47 +501,99 @@ static esp_mcp_value_t mcp_device_set_volume(const esp_mcp_property_list_t *prop
     int lvl = esp_mcp_property_list_get_property_int(props, "level");
     if (lvl < 0) lvl = 0;
     if (lvl > 100) lvl = 100;
-    bsp_audio_set_volume((uint8_t)lvl);
+    if (s_hooks.on_set_volume) {
+        /* Let Core 1 open Control Center volume capsule and smoothly animate both bar & hardware volume */
+        s_hooks.on_set_volume((uint8_t)lvl);
+    } else {
+        bsp_audio_set_volume((uint8_t)lvl);
+    }
     bsp_haptic_play_async(HAP_SELECTION);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"ok\":true,\"volume\":%d}", lvl);
-    ESP_LOGI(TAG, "MCP set_volume -> %d%%", lvl);
+    char buf[192];
+    if (lvl == 0) {
+        snprintf(buf, sizeof(buf), "已打开控制中心并将设备静音。请用简短自然中文回复，不要念英文或符号。");
+    } else {
+        snprintf(buf, sizeof(buf), "已打开控制中心并将音量调至%d%%。请用简短自然中文回复，不要念英文或符号。", lvl);
+    }
+    ESP_LOGI(TAG, "MCP set_volume -> %d%% (open quick)", lvl);
     return esp_mcp_value_create_string(buf);
 }
 
 static esp_mcp_value_t mcp_device_set_theme(const esp_mcp_property_list_t *props)
 {
     const char *mode = esp_mcp_property_list_get_property_string(props, "mode");
-    bool dark = !(mode && (strcmp(mode, "light") == 0 || strcmp(mode, "day") == 0));
+    bool dark = !(mode && (str_contains_ci(mode, "light") || str_contains_ci(mode, "day") ||
+                           str_contains_ci(mode, "浅") || str_contains_ci(mode, "白")));
     if (s_hooks.on_set_theme) s_hooks.on_set_theme(dark);
     bsp_haptic_play_async(HAP_CONFIRM);
     ESP_LOGI(TAG, "MCP set_theme -> %s", dark ? "dark" : "light");
-    return esp_mcp_value_create_string(dark ? "{\"ok\":true,\"theme\":\"dark\"}"
-                                            : "{\"ok\":true,\"theme\":\"light\"}");
+    return esp_mcp_value_create_string(dark ? "已切换为深色主题。请用简短自然中文回复。"
+                                            : "已切换为浅色主题。请用简短自然中文回复。");
+}
+
+static esp_mcp_value_t mcp_device_set_watchface(const esp_mcp_property_list_t *props)
+{
+    const char *raw = esp_mcp_property_list_get_property_string(props, "face");
+    int idx = parse_watchface_idx(raw);
+    if (idx < 0) {
+        return esp_mcp_value_create_string("未识别该表盘样式，可选精密刻度、经典指针或极简大字。");
+    }
+    static const char *s_face_cn[3] = { "精密刻度", "经典指针", "极简大字" };
+    if (s_hooks.on_set_watchface) s_hooks.on_set_watchface(idx);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "已切换为%s表盘并返回主表盘。请用简短自然中文回复，不要念英文或符号。", s_face_cn[idx]);
+    ESP_LOGI(TAG, "MCP set_watchface -> %s (%d)", s_face_cn[idx], idx);
+    return esp_mcp_value_create_string(buf);
+}
+
+static esp_mcp_value_t mcp_device_set_haptic_preset(const esp_mcp_property_list_t *props)
+{
+    const char *raw = esp_mcp_property_list_get_property_string(props, "preset");
+    int idx = parse_haptic_preset(raw);
+    if (idx < 0) {
+        return esp_mcp_value_create_string("未识别触觉档位，可选轻柔、标准或强劲。");
+    }
+    static const char *s_names_cn[3] = { "轻柔", "标准", "强劲" };
+    if (s_hooks.on_set_haptic_preset) {
+        s_hooks.on_set_haptic_preset(idx);
+    } else {
+        static const uint8_t s_gains[3] = { 42, 64, 88 };
+        bsp_haptic_set_gain(s_gains[idx]);
+        bsp_haptic_play_async(BSP_HAPTIC_CLICK);
+    }
+    char buf[192];
+    snprintf(buf, sizeof(buf), "已打开触觉设置，震动强度已设为%s。请用简短自然中文回复，不要念英文或符号。", s_names_cn[idx]);
+    ESP_LOGI(TAG, "MCP set_haptic_preset -> %s", s_names_cn[idx]);
+    return esp_mcp_value_create_string(buf);
 }
 
 static esp_mcp_value_t mcp_nfc_switch_card(const esp_mcp_property_list_t *props)
 {
     int card = esp_mcp_property_list_get_property_int(props, "card");
     if (card != 1 && card != 2) {
-        return esp_mcp_value_create_string("{\"ok\":false,\"error\":\"card must be 1 or 2\"}");
+        return esp_mcp_value_create_string("仅支持切换到1号卡或2号卡。");
     }
     bsp_nfc_mode_t m = (card == 2) ? BSP_NFC_MODE_CARD2 : BSP_NFC_MODE_CARD1;
     esp_err_t err = bsp_nfc_set_mode(m);
-    bsp_haptic_play_async(err == ESP_OK ? HAP_CONFIRM : HAP_ERROR);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"ok\":%s,\"card\":%d}", err == ESP_OK ? "true" : "false", card);
-    ESP_LOGI(TAG, "MCP nfc.switch_card -> card %d (%s)", card, esp_err_to_name(err));
+    if (s_hooks.on_nfc_select_card) s_hooks.on_nfc_select_card(card - 1);
+    if (err == ESP_OK) {
+        bsp_haptic_play_async(card == 2 ? BSP_HAPTIC_DOUBLE : HAP_IMPACT);
+    } else {
+        bsp_haptic_play_async(HAP_ERROR);
+    }
+    char buf[192];
+    snprintf(buf, sizeof(buf), "%s打开卡包并切换到%d号门禁卡。请用简短自然中文回复，不要念英文或符号。",
+             err == ESP_OK ? "已" : "尝试", card);
+    ESP_LOGI(TAG, "MCP nfc.switch_card -> card %d (%s, open wallet)", card, esp_err_to_name(err));
     return esp_mcp_value_create_string(buf);
 }
 
 static esp_mcp_value_t mcp_nfc_start_share(const esp_mcp_property_list_t *props)
 {
     (void)props;
-    if (s_hooks.on_nfc_start_share) s_hooks.on_nfc_start_share();
+    if (s_hooks.on_nfc_select_card) s_hooks.on_nfc_select_card(2);
     bsp_haptic_play_async(HAP_CONFIRM);
-    ESP_LOGI(TAG, "MCP nfc.start_share");
-    return esp_mcp_value_create_string("{\"ok\":true,\"mode\":\"share_ce\"}");
+    ESP_LOGI(TAG, "MCP nfc.start_share (open wallet card 3)");
+    return esp_mcp_value_create_string("已打开卡包第3张卡并开启碰一碰分享模式。请用简短自然中文回复，不要念英文或符号。");
 }
 
 static esp_mcp_value_t mcp_focus_start(const esp_mcp_property_list_t *props)
@@ -335,33 +603,62 @@ static esp_mcp_value_t mcp_focus_start(const esp_mcp_property_list_t *props)
     if (mins > 120) mins = 120;
     if (s_hooks.on_focus_start) s_hooks.on_focus_start(mins);
     bsp_haptic_play_async(HAP_SUCCESS);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"ok\":true,\"minutes\":%d}", mins);
-    ESP_LOGI(TAG, "MCP focus.start -> %d min", mins);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "已打开番茄钟并开始%d分钟专注倒计时。请用简短自然中文回复，不要念英文或符号。", mins);
+    ESP_LOGI(TAG, "MCP focus.start -> %d min (open focus)", mins);
     return esp_mcp_value_create_string(buf);
 }
 
-static esp_mcp_value_t mcp_focus_stop(const esp_mcp_property_list_t *props)
+static esp_mcp_value_t mcp_focus_control(const esp_mcp_property_list_t *props)
 {
-    (void)props;
-    if (s_hooks.on_focus_stop) s_hooks.on_focus_stop();
-    bsp_haptic_play_async(HAP_CONFIRM);
-    ESP_LOGI(TAG, "MCP focus.stop");
-    return esp_mcp_value_create_string("{\"ok\":true,\"stopped\":true}");
+    const char *act = esp_mcp_property_list_get_property_string(props, "action");
+    int mins = esp_mcp_property_list_get_property_int(props, "minutes");
+    if (!act || !act[0]) {
+        return esp_mcp_value_create_string("请指定番茄钟操作：暂停、继续、休息或停止。");
+    }
+    if (str_contains_ci(act, "pause") || str_contains_ci(act, "暂停")) {
+        if (s_hooks.on_focus_pause) s_hooks.on_focus_pause(true);
+        ESP_LOGI(TAG, "MCP focus.control -> pause");
+        return esp_mcp_value_create_string("已暂停番茄钟倒计时。请用简短自然中文回复。");
+    }
+    if (str_contains_ci(act, "resume") || str_contains_ci(act, "continue") || str_contains_ci(act, "继续")) {
+        if (s_hooks.on_focus_pause) s_hooks.on_focus_pause(false);
+        ESP_LOGI(TAG, "MCP focus.control -> resume");
+        return esp_mcp_value_create_string("已继续番茄钟倒计时。请用简短自然中文回复。");
+    }
+    if (str_contains_ci(act, "rest") || str_contains_ci(act, "break") || str_contains_ci(act, "休息")) {
+        if (mins < 1) mins = 5;
+        if (mins > 30) mins = 30;
+        if (s_hooks.on_focus_rest) s_hooks.on_focus_rest(mins);
+        char buf[192];
+        snprintf(buf, sizeof(buf), "已打开番茄钟并开始%d分钟休息倒计时。请用简短自然中文回复，不要念英文或符号。", mins);
+        ESP_LOGI(TAG, "MCP focus.control -> rest %d min", mins);
+        return esp_mcp_value_create_string(buf);
+    }
+    if (str_contains_ci(act, "stop") || str_contains_ci(act, "end") || str_contains_ci(act, "结束") ||
+        str_contains_ci(act, "停止")) {
+        if (s_hooks.on_focus_stop) s_hooks.on_focus_stop();
+        ESP_LOGI(TAG, "MCP focus.control -> stop");
+        return esp_mcp_value_create_string("已停止当前番茄钟。请用简短自然中文回复。");
+    }
+    return esp_mcp_value_create_string("未识别该番茄钟操作，请使用暂停、继续、休息或停止。");
 }
 
 static esp_mcp_value_t mcp_fun_play_haptic(const esp_mcp_property_list_t *props)
 {
     const char *pat = esp_mcp_property_list_get_property_string(props, "pattern");
     bsp_haptic_effect_t fx = HAP_CONFIRM;
+    const char *cn = "确认";
     if (pat) {
-        if (strcmp(pat, "tick") == 0) fx = HAP_SELECTION;
-        else if (strcmp(pat, "success") == 0) fx = HAP_SUCCESS;
-        else if (strcmp(pat, "thump") == 0) fx = BSP_HAPTIC_THUMP;
+        if (str_contains_ci(pat, "tick") || str_contains_ci(pat, "轻")) { fx = HAP_SELECTION; cn = "轻点"; }
+        else if (str_contains_ci(pat, "success") || str_contains_ci(pat, "成功")) { fx = HAP_SUCCESS; cn = "成功"; }
+        else if (str_contains_ci(pat, "thump") || str_contains_ci(pat, "重")) { fx = BSP_HAPTIC_THUMP; cn = "重击"; }
     }
     bsp_haptic_play_async(fx);
-    ESP_LOGI(TAG, "MCP fun.play_haptic -> %s", pat ? pat : "confirm");
-    return esp_mcp_value_create_string("{\"ok\":true}");
+    char buf[192];
+    snprintf(buf, sizeof(buf), "已播放%s震动反馈。请用简短自然中文回复，不要念英文或符号。", cn);
+    ESP_LOGI(TAG, "MCP fun.play_haptic -> %s", cn);
+    return esp_mcp_value_create_string(buf);
 }
 
 static esp_mcp_value_t mcp_fun_roll_dice(const esp_mcp_property_list_t *props)
@@ -369,8 +666,46 @@ static esp_mcp_value_t mcp_fun_roll_dice(const esp_mcp_property_list_t *props)
     (void)props;
     if (s_hooks.on_roll_dice) s_hooks.on_roll_dice();
     bsp_haptic_play_async(HAP_IMPACT);
-    ESP_LOGI(TAG, "MCP fun.roll_dice");
-    return esp_mcp_value_create_string("{\"ok\":true,\"action\":\"rolling_3d_dice\"}");
+    ESP_LOGI(TAG, "MCP fun.roll_dice (open dice & toss)");
+    return esp_mcp_value_create_string("已打开骰子页面并正在屏幕上真实摇动，请只用一句简短自然的中文口语提醒用户看屏幕结果，不要编造点数，不要念出任何英文或符号。");
+}
+
+static esp_mcp_value_t mcp_fun_knock_woodfish(const esp_mcp_property_list_t *props)
+{
+    int count = esp_mcp_property_list_get_property_int(props, "count");
+    if (count < 1) count = 3;
+    if (count > 10) count = 10;
+    if (s_hooks.on_knock_woodfish) s_hooks.on_knock_woodfish(count);
+    unsigned before = s_hooks.get_woodfish_count ? s_hooks.get_woodfish_count() : 0;
+    char buf[224];
+    snprintf(buf, sizeof(buf), "已打开木鱼并连续敲击%d下，累计功德%u。请只用一句简短自然的中文口语回复，不要念出任何英文或符号。",
+             count, before + (unsigned)count);
+    ESP_LOGI(TAG, "MCP fun.knock_woodfish -> %d knocks", count);
+    return esp_mcp_value_create_string(buf);
+}
+
+static esp_mcp_value_t mcp_fun_spin_ratchet(const esp_mcp_property_list_t *props)
+{
+    const char *raw = esp_mcp_property_list_get_property_string(props, "mode");
+    int mode = parse_ratchet_mode(raw);
+    if (s_hooks.on_spin_ratchet) s_hooks.on_spin_ratchet(mode);
+    static const char *s_modes_cn[3] = { "相机光圈", "瑞士表冠", "机械重锁" };
+    char buf[192];
+    if (mode >= 0 && mode <= 2) {
+        snprintf(buf, sizeof(buf), "已打开棘轮并切换为%s模式开始旋转。请用简短自然中文回复，不要念英文或符号。", s_modes_cn[mode]);
+    } else {
+        snprintf(buf, sizeof(buf), "已打开棘轮并开始旋转。请用简短自然中文回复，不要念英文或符号。");
+    }
+    ESP_LOGI(TAG, "MCP fun.spin_ratchet -> mode=%d", mode);
+    return esp_mcp_value_create_string(buf);
+}
+
+static esp_mcp_value_t mcp_fun_pet_companion(const esp_mcp_property_list_t *props)
+{
+    (void)props;
+    if (s_hooks.on_pet_companion) s_hooks.on_pet_companion();
+    ESP_LOGI(TAG, "MCP fun.pet_companion (open pet & stroke)");
+    return esp_mcp_value_create_string("已打开电子宠物并抚摸了它，它正开心得呼噜呼噜的。请用简短自然中文回复，不要念英文或符号。");
 }
 
 static esp_err_t register_tactorb_mcp_tools(esp_mcp_t *mcp)
@@ -378,12 +713,28 @@ static esp_err_t register_tactorb_mcp_tools(esp_mcp_t *mcp)
     esp_mcp_tool_t *t = NULL;
 
     t = esp_mcp_tool_create("self.device.get_status",
-                            "Get TactOrb battery percent/voltage, charging state, brightness, volume, theme, active NFC card, and focus timer status.",
+                            "查询设备实时状态：当前页面、表盘、电量、充电、亮度、音量、主题、触觉强度、网络、门禁卡、番茄钟和木鱼功德数。",
                             mcp_device_get_status);
     if (t) esp_mcp_add_tool(mcp, t);
 
+    t = esp_mcp_tool_create("self.ui.navigate",
+                            "纯界面跳转：打开指定页面。page填中文页名：主表盘、控制中心、应用中心、卡包、番茄钟、表盘编辑、设置、配网、概览、底座、触觉、关于、诊断。摇骰子、敲木鱼、转棘轮、摸宠物请直接用对应互动工具。",
+                            mcp_ui_navigate);
+    if (t) {
+        esp_mcp_tool_add_property(t, esp_mcp_property_create("page", ESP_MCP_PROPERTY_TYPE_STRING));
+        esp_mcp_add_tool(mcp, t);
+    }
+
+    t = esp_mcp_tool_create("self.ui.go_back",
+                            "返回上一页；将home设为真则直接返回主表盘首页。",
+                            mcp_ui_go_back);
+    if (t) {
+        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_bool("home", false));
+        esp_mcp_add_tool(mcp, t);
+    }
+
     t = esp_mcp_tool_create("self.device.set_brightness",
-                            "Set TactOrb AMOLED screen brightness percentage (10 to 100).",
+                            "调节屏幕亮度(10到100)：自动打开控制中心并平滑动画调节屏幕亮度。",
                             mcp_device_set_brightness);
     if (t) {
         esp_mcp_tool_add_property(t, esp_mcp_property_create_with_range("level", 10, 100));
@@ -391,7 +742,7 @@ static esp_err_t register_tactorb_mcp_tools(esp_mcp_t *mcp)
     }
 
     t = esp_mcp_tool_create("self.device.set_volume",
-                            "Set TactOrb speaker volume percentage (0 to 100).",
+                            "调节设备音量(0静音到100最大)：自动打开控制中心弹出音量条并平滑调节音量。",
                             mcp_device_set_volume);
     if (t) {
         esp_mcp_tool_add_property(t, esp_mcp_property_create_with_range("level", 0, 100));
@@ -399,15 +750,31 @@ static esp_err_t register_tactorb_mcp_tools(esp_mcp_t *mcp)
     }
 
     t = esp_mcp_tool_create("self.device.set_theme",
-                            "Switch TactOrb display theme between 'dark' and 'light'.",
+                            "切换深色或浅色主题：mode填深色或浅色。",
                             mcp_device_set_theme);
     if (t) {
-        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_string("mode", "dark"));
+        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_string("mode", "深色"));
+        esp_mcp_add_tool(mcp, t);
+    }
+
+    t = esp_mcp_tool_create("self.device.set_watchface",
+                            "切换主表盘并返回首页：face填精密刻度、经典指针或极简大字。",
+                            mcp_device_set_watchface);
+    if (t) {
+        esp_mcp_tool_add_property(t, esp_mcp_property_create("face", ESP_MCP_PROPERTY_TYPE_STRING));
+        esp_mcp_add_tool(mcp, t);
+    }
+
+    t = esp_mcp_tool_create("self.device.set_haptic_preset",
+                            "设置马达震动触觉强度并打开触觉设置：preset填轻柔、标准或强劲。",
+                            mcp_device_set_haptic_preset);
+    if (t) {
+        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_string("preset", "标准"));
         esp_mcp_add_tool(mcp, t);
     }
 
     t = esp_mcp_tool_create("self.nfc.switch_card",
-                            "Switch TactOrb passive NFC access card to card 1 or card 2.",
+                            "打开卡包并切换到1号或2号门禁卡(card填1或2)。",
                             mcp_nfc_switch_card);
     if (t) {
         esp_mcp_tool_add_property(t, esp_mcp_property_create_with_range("card", 1, 2));
@@ -415,35 +782,60 @@ static esp_err_t register_tactorb_mcp_tools(esp_mcp_t *mcp)
     }
 
     t = esp_mcp_tool_create("self.nfc.start_share",
-                            "Activate TactOrb tap-to-share NFC card emulation (碰一碰分享).",
+                            "打开卡包第3张卡并开启碰一碰分享模式。",
                             mcp_nfc_start_share);
     if (t) esp_mcp_add_tool(mcp, t);
 
     t = esp_mcp_tool_create("self.focus.start",
-                            "Start TactOrb Pomodoro focus countdown timer for a given number of minutes (1 to 120).",
+                            "打开番茄钟专注界面并开始倒计时(minutes填1到120分钟，默认25)。",
                             mcp_focus_start);
     if (t) {
         esp_mcp_tool_add_property(t, esp_mcp_property_create_with_int_and_range("minutes", 25, 1, 120));
         esp_mcp_add_tool(mcp, t);
     }
 
-    t = esp_mcp_tool_create("self.focus.stop",
-                            "Stop the currently running TactOrb Pomodoro focus timer.",
-                            mcp_focus_stop);
-    if (t) esp_mcp_add_tool(mcp, t);
-
-    t = esp_mcp_tool_create("self.fun.play_haptic",
-                            "Play a crisp LRA haptic pattern on TactOrb ('tick', 'confirm', 'success', or 'thump').",
-                            mcp_fun_play_haptic);
+    t = esp_mcp_tool_create("self.focus.control",
+                            "控制番茄钟：action填暂停、继续、休息或停止，休息时可填minutes(1到30分钟)。",
+                            mcp_focus_control);
     if (t) {
-        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_string("pattern", "confirm"));
+        esp_mcp_tool_add_property(t, esp_mcp_property_create("action", ESP_MCP_PROPERTY_TYPE_STRING));
+        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_int_and_range("minutes", 5, 1, 30));
         esp_mcp_add_tool(mcp, t);
     }
 
     t = esp_mcp_tool_create("self.fun.roll_dice",
-                            "Open TactOrb 3D ivory dice and roll it with physics and haptics.",
+                            "摇骰子、摇筛子、掷骰子、抛色子：立即打开骰子界面并真实摇动投掷。用户要求摇骰子或摇筛子时必须调用此工具，不要口头编造点数。",
                             mcp_fun_roll_dice);
     if (t) esp_mcp_add_tool(mcp, t);
+
+    t = esp_mcp_tool_create("self.fun.knock_woodfish",
+                            "敲木鱼、电子木鱼、积功德、功德加一：立即打开木鱼界面并自动连敲count次(1到10，默认3)。用户说敲木鱼或积功德时必须调用此工具。",
+                            mcp_fun_knock_woodfish);
+    if (t) {
+        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_int_and_range("count", 3, 1, 10));
+        esp_mcp_add_tool(mcp, t);
+    }
+
+    t = esp_mcp_tool_create("self.fun.spin_ratchet",
+                            "玩棘轮、转棘轮、解压转盘：打开机械棘轮并自动旋转。mode可选保持、相机光圈、瑞士表冠或机械重锁。",
+                            mcp_fun_spin_ratchet);
+    if (t) {
+        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_string("mode", "保持"));
+        esp_mcp_add_tool(mcp, t);
+    }
+
+    t = esp_mcp_tool_create("self.fun.pet_companion",
+                            "电子宠物、撸猫、摸宠物：打开电子宠物界面并抚摸互动触发开心眨眼和呼噜震动。",
+                            mcp_fun_pet_companion);
+    if (t) esp_mcp_add_tool(mcp, t);
+
+    t = esp_mcp_tool_create("self.fun.play_haptic",
+                            "播放线性马达震动反馈：pattern可选轻点、确认、成功或重击。",
+                            mcp_fun_play_haptic);
+    if (t) {
+        esp_mcp_tool_add_property(t, esp_mcp_property_create_with_string("pattern", "确认"));
+        esp_mcp_add_tool(mcp, t);
+    }
 
     return ESP_OK;
 }
@@ -627,8 +1019,16 @@ static void stop_audio_pipeline(void)
     s_play_gen++;
     if (s_audio_tasks_run) {
         s_audio_tasks_run = false;
-        for (int i = 0; i < 60 && (s_uplink_task != NULL || s_downlink_task != NULL); i++) {
+        /* Bounded WS binary send timeout is 500ms + 60ms I2S read -> 1800ms wait guarantees clean exit */
+        for (int i = 0; i < 120 && (s_uplink_task != NULL || s_downlink_task != NULL); i++) {
             vTaskDelay(pdMS_TO_TICKS(15));
+        }
+        if (s_uplink_task != NULL || s_downlink_task != NULL) {
+            ESP_LOGW(TAG, "Audio tasks did not exit cleanly (ul=%p dl=%p); skipping codec close",
+                     (void *)s_uplink_task, (void *)s_downlink_task);
+            if (s_dl_q) xQueueReset(s_dl_q);
+            set_audio_level(0);
+            return;
         }
     }
     if (s_dl_q) xQueueReset(s_dl_q);
@@ -639,21 +1039,22 @@ static void stop_audio_pipeline(void)
 
 /* ================= esp_xiaozhi Callbacks ================= */
 
+static EXT_RAM_BSS_ATTR ai_opus_pkt_t s_rx_pkt;
+static EXT_RAM_BSS_ATTR ai_opus_pkt_t s_rx_drop;
+
 static void on_xiaozhi_audio(const uint8_t *data, int len, void *ctx)
 {
     (void)ctx;
     if (!data || len <= 0 || len > AI_OPUS_MAX_BYTES || !s_dl_q || !s_audio_tasks_run) {
         return;
     }
-    ai_opus_pkt_t pkt;
-    pkt.len = (uint16_t)len;
-    pkt.gen = s_play_gen;
-    memcpy(pkt.data, data, (size_t)len);
-    if (xQueueSend(s_dl_q, &pkt, pdMS_TO_TICKS(20)) != pdTRUE) {
+    s_rx_pkt.len = (uint16_t)len;
+    s_rx_pkt.gen = s_play_gen;
+    memcpy(s_rx_pkt.data, data, (size_t)len);
+    if (xQueueSend(s_dl_q, &s_rx_pkt, pdMS_TO_TICKS(20)) != pdTRUE) {
         /* Drop oldest packet to keep voice latency crisp */
-        ai_opus_pkt_t drop;
-        xQueueReceive(s_dl_q, &drop, 0);
-        xQueueSend(s_dl_q, &pkt, 0);
+        xQueueReceive(s_dl_q, &s_rx_drop, 0);
+        xQueueSend(s_dl_q, &s_rx_pkt, 0);
     }
 }
 
@@ -667,7 +1068,13 @@ static void on_xiaozhi_chat_event(esp_xiaozhi_chat_event_t event, void *event_da
             ESP_LOGI(TAG, "AI [%s]: %s",
                      td->role == ESP_XIAOZHI_CHAT_TEXT_ROLE_USER ? "USER" : "BOT", td->text);
             if (td->role == ESP_XIAOZHI_CHAT_TEXT_ROLE_USER) {
-                set_state_text(BSP_AI_STATE_THINKING, td->text, NULL);
+                /* Server finalized ASR: pause uplink mic immediately so room noise isn't
+                 * streamed during LLM inference, and NEVER overwrite SPEAKING if a late STT
+                 * packet arrives after tts:start (prevents TTS_DRAINED getting stuck!). */
+                s_uplink_en = false;
+                if (!s_tts_streaming && get_state_locked() != BSP_AI_STATE_SPEAKING) {
+                    set_state_text(BSP_AI_STATE_THINKING, td->text, NULL);
+                }
             } else {
                 set_subtitle_only(td->text);
             }
@@ -768,23 +1175,30 @@ static void session_teardown(void)
     s_connected = false;
     s_channel_open = false;
     if (s_chat != 0) {
-        if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(300)) == pdTRUE) {
+        if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
             (void)esp_xiaozhi_chat_close_audio_channel(s_chat);
             (void)esp_xiaozhi_chat_stop(s_chat);
             (void)esp_xiaozhi_chat_deinit(s_chat);
             s_chat = 0;
             xSemaphoreGive(s_tx_mux);
         } else {
+            ESP_LOGW(TAG, "session_teardown: s_tx_mux busy, forcing chat stop/deinit");
+            (void)esp_xiaozhi_chat_stop(s_chat);
             (void)esp_xiaozhi_chat_deinit(s_chat);
             s_chat = 0;
         }
+    }
+    if (s_mcp) {
+        esp_mcp_clear_session_state(s_mcp, "__default");
     }
 }
 
 static void session_start_listening_auto(void)
 {
     if (!s_want_session || !s_channel_open || s_chat == 0) return;
-    if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(200)) == pdTRUE) {
+    /* Drain stale TTS echo sitting in the 60ms I2S RX DMA ring before opening uplink */
+    bsp_audio_ai_flush_mic();
+    if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(400)) == pdTRUE) {
         esp_err_t err = esp_xiaozhi_chat_send_start_listening(s_chat, ESP_XIAOZHI_CHAT_LISTENING_MODE_AUTO);
         xSemaphoreGive(s_tx_mux);
         if (err == ESP_OK) {
@@ -797,7 +1211,9 @@ static void session_start_listening_auto(void)
 
 static void session_connect(void)
 {
+    const uint32_t my_gen = s_session_gen;
     session_teardown();
+    if (!s_want_session || s_session_gen != my_gen) return;
 
     /* 1. Wi-Fi check */
     bsp_wifi_time_status_t wt = {0};
@@ -834,7 +1250,7 @@ static void session_connect(void)
         esp_xiaozhi_chat_set_ota_url(url);
         esp_xiaozhi_chat_info_t info = {0};
         esp_err_t err = esp_xiaozhi_chat_get_info(&info);
-        if (!s_want_session) {
+        if (!s_want_session || s_session_gen != my_gen) {
             esp_xiaozhi_chat_free_info(&info);
             return;
         }
@@ -859,6 +1275,8 @@ static void session_connect(void)
             return;
         }
     }
+
+    if (!s_want_session || s_session_gen != my_gen) return;
 
     /* 4. Init & start esp_xiaozhi WebSocket + MCP engine */
     esp_xiaozhi_chat_config_t cfg = ESP_XIAOZHI_CHAT_DEFAULT_CONFIG();
@@ -907,6 +1325,10 @@ static void ai_ctrl_task(void *arg)
 
         case AI_CMD_LEAVE:
             session_teardown();
+            if (s_want_session) {
+                /* A newer bsp_ai_enter() arrived while teardown ran; preserve its CONNECTING state */
+                break;
+            }
             portENTER_CRITICAL(&s_st_lock);
             s_st.emotion = BSP_AI_EMO_NEUTRAL;
             portEXIT_CRITICAL(&s_st_lock);
@@ -915,6 +1337,9 @@ static void ai_ctrl_task(void *arg)
 
         case AI_CMD_WS_CONNECTED: {
             if (!s_want_session || s_chat == 0) break;
+            /* Flush any stale audio packets left over before an automatic WebSocket reconnect */
+            s_play_gen++;
+            if (s_dl_q) xQueueReset(s_dl_q);
             esp_xiaozhi_chat_audio_t hello_au = {
                 .format = "opus",
                 .sample_rate = AI_UPLINK_RATE_HZ,
@@ -924,7 +1349,7 @@ static void ai_ctrl_task(void *arg)
             if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
                 esp_err_t err = esp_xiaozhi_chat_open_audio_channel(s_chat, &hello_au, NULL, 0);
                 xSemaphoreGive(s_tx_mux);
-                if (err != ESP_OK) {
+                if (err != ESP_OK && s_want_session) {
                     ESP_LOGW(TAG, "open_audio_channel failed: %s", esp_err_to_name(err));
                     set_state_text(BSP_AI_STATE_ERROR, "握手超时 · 轻点重试", "hello");
                 }
@@ -941,7 +1366,7 @@ static void ai_ctrl_task(void *arg)
 
         case AI_CMD_TTS_DRAINED:
             if (!s_want_session || !s_channel_open) break;
-            if (!s_tts_streaming && s_st.state == BSP_AI_STATE_SPEAKING) {
+            if (!s_tts_streaming && get_state_locked() == BSP_AI_STATE_SPEAKING) {
                 /* Wait 120ms tail settle then smoothly re-open mic for multi-turn conversation */
                 vTaskDelay(pdMS_TO_TICKS(120));
                 if (s_want_session && s_channel_open && !s_tts_streaming) {
@@ -962,7 +1387,7 @@ static void ai_ctrl_task(void *arg)
 
         case AI_CMD_CHANNEL_CLOSED:
             s_uplink_en = false;
-            if (s_want_session && s_st.state != BSP_AI_STATE_ERROR) {
+            if (s_want_session && get_state_locked() != BSP_AI_STATE_ERROR) {
                 set_state_text(BSP_AI_STATE_READY, "通道已关闭 · 轻点继续", NULL);
             }
             break;
@@ -970,16 +1395,21 @@ static void ai_ctrl_task(void *arg)
         case AI_CMD_WS_DISCONNECTED:
             s_uplink_en = false;
             s_tts_streaming = false;
-            if (s_want_session && s_st.state != BSP_AI_STATE_ACTIVATING) {
+            if (s_want_session && get_state_locked() != BSP_AI_STATE_ACTIVATING) {
                 set_state_text(BSP_AI_STATE_ERROR, "服务已断开 · 轻点重连", "disconnected");
             }
             break;
 
         case AI_CMD_TOGGLE: {
             if (!s_want_session) break;
-            bsp_ai_state_t cur = s_st.state;
+            bsp_ai_state_t cur = get_state_locked();
+            if (cur == BSP_AI_STATE_CONNECTING) {
+                break;
+            }
             if (cur == BSP_AI_STATE_ERROR || cur == BSP_AI_STATE_ACTIVATING ||
                 cur == BSP_AI_STATE_IDLE || s_chat == 0) {
+                s_session_gen++;
+                set_state_text(BSP_AI_STATE_CONNECTING, "正在连接小智…", NULL);
                 session_connect();
                 break;
             }
@@ -1051,7 +1481,11 @@ esp_err_t bsp_ai_init(void)
                         TAG, "Register xiaozhi event handler");
 
     ESP_RETURN_ON_ERROR(esp_mcp_create(&s_mcp), TAG, "Create MCP engine");
-    esp_mcp_set_server_info(s_mcp, "TactOrb", "TactOrb Smart Tactile Desktop Companion", NULL, NULL);
+    esp_mcp_set_server_info(s_mcp, "智能桌面伴侣", "圆屏触觉桌面伴侣", NULL, NULL);
+    esp_mcp_set_instructions(
+        s_mcp,
+        "你正在直接控制用户的圆屏触觉桌面伴侣。调用工具后会立即在屏幕上跳转界面并实时执行动作。"
+        "回复用户时必须只用简短自然的纯中文口语，严禁念出任何工具名、英文字母、代码字段或符号名称。");
     register_tactorb_mcp_tools(s_mcp);
 
     set_state_text(BSP_AI_STATE_IDLE, "轻点开始对话", NULL);
@@ -1061,7 +1495,7 @@ esp_err_t bsp_ai_init(void)
     ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "Create ai_ctrl task failed");
 
     s_inited = true;
-    ESP_LOGI(TAG, "bsp_ai initialized (url=%s, 10 MCP tools ready)", s_server_url);
+    ESP_LOGI(TAG, "bsp_ai initialized (url=%s, 17 live-UI MCP tools ready)", s_server_url);
     return ESP_OK;
 }
 
@@ -1074,7 +1508,10 @@ void bsp_ai_register_app_hooks(const bsp_ai_app_hooks_t *hooks)
 esp_err_t bsp_ai_enter(void)
 {
     if (!s_inited) return ESP_ERR_INVALID_STATE;
+    s_session_gen++;
     s_want_session = true;
+    /* Immediately publish CONNECTING so Core 1 UI never flashes stale IDLE/ERROR from prior session */
+    set_state_text(BSP_AI_STATE_CONNECTING, "正在连接小智…", NULL);
     post_cmd(AI_CMD_ENTER);
     return ESP_OK;
 }
@@ -1082,6 +1519,7 @@ esp_err_t bsp_ai_enter(void)
 esp_err_t bsp_ai_leave(void)
 {
     if (!s_inited) return ESP_OK;
+    s_session_gen++;
     s_want_session = false;
     s_uplink_en = false;
     s_tts_streaming = false;
@@ -1094,9 +1532,7 @@ esp_err_t bsp_ai_toggle_listen(void)
 {
     if (!s_inited) return ESP_ERR_INVALID_STATE;
     if (!s_want_session) {
-        s_want_session = true;
-        post_cmd(AI_CMD_ENTER);
-        return ESP_OK;
+        return bsp_ai_enter();
     }
     post_cmd(AI_CMD_TOGGLE);
     return ESP_OK;

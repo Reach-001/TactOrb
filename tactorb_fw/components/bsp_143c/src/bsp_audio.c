@@ -489,9 +489,136 @@ static void play_dice_clack_poly(void)
     }
 }
 
+static volatile bool s_alarm_abort = false;
+static int16_t *s_timer_alarm_pcm = NULL;
+static int s_timer_alarm_frames = 0;
+
+static bool ensure_timer_alarm_pcm(void)
+{
+    if (s_timer_alarm_pcm && s_timer_alarm_frames > 0) return true;
+
+    /* Apple Watch Timer-inspired 4-note warm-glass F-major arpeggio (920ms @ 48kHz):
+     * F5 (0ms) -> A5 (120ms) -> C6 (240ms) -> F6 shimmer (380ms).
+     * Rendered once into PSRAM via recursive oscillators (~9ms CPU) for zero-jitter repeats. */
+    typedef struct {
+        int onset_frame;
+        float gain;
+        float c1, s1, re1, im1;
+        float cc, sc, rec, imc;
+        float c2, s2, re2, im2;
+        float c3, s3, re3, im3;
+        float env_mul, h2_mul, h3_mul;
+        float env, h2_e, h3_e;
+    } alarm_voice_t;
+
+    const float inv_fs = 1.0f / (float)AUDIO_SAMPLE_RATE;
+    static const struct {
+        int onset_ms;
+        float f1, f2, gain, tau;
+    } cfg[4] = {
+        {   0,  698.46f, 1396.91f, 0.34f, 0.24f }, /* F5 (rides burst 1) */
+        { 115,  880.00f, 1760.00f, 0.34f, 0.24f }, /* A5 (rides burst 1) */
+        { 255, 1046.50f, 2093.00f, 0.42f, 0.30f }, /* C6 (lands on burst 2) */
+        { 390, 1396.91f, 2793.83f, 0.30f, 0.34f }, /* F6 warm shimmer */
+    };
+
+    alarm_voice_t voices[4];
+    for (int v = 0; v < 4; v++) {
+        float w1 = 2.0f * (float)M_PI * cfg[v].f1 * inv_fs;
+        float wc = 2.0f * (float)M_PI * (cfg[v].f1 + 1.6f) * inv_fs;
+        float w2 = 2.0f * (float)M_PI * cfg[v].f2 * inv_fs;
+        float w3 = 2.0f * (float)M_PI * (cfg[v].f1 * 3.0f) * inv_fs;
+        voices[v].onset_frame = (AUDIO_SAMPLE_RATE * cfg[v].onset_ms) / 1000;
+        voices[v].gain = cfg[v].gain;
+        voices[v].c1 = cosf(w1); voices[v].s1 = sinf(w1); voices[v].re1 = 1.0f; voices[v].im1 = 0.0f;
+        voices[v].cc = cosf(wc); voices[v].sc = sinf(wc); voices[v].rec = 1.0f; voices[v].imc = 0.0f;
+        voices[v].c2 = cosf(w2); voices[v].s2 = sinf(w2); voices[v].re2 = 1.0f; voices[v].im2 = 0.0f;
+        voices[v].c3 = cosf(w3); voices[v].s3 = sinf(w3); voices[v].re3 = 1.0f; voices[v].im3 = 0.0f;
+        voices[v].env_mul = expf(-inv_fs / cfg[v].tau);
+        voices[v].h2_mul  = expf(-inv_fs / 0.12f);
+        voices[v].h3_mul  = expf(-inv_fs / 0.04f);
+        voices[v].env = 1.0f; voices[v].h2_e = 1.0f; voices[v].h3_e = 1.0f;
+    }
+
+    const int total_frames = (AUDIO_SAMPLE_RATE * 920) / 1000;
+    const int atk_frames = (AUDIO_SAMPLE_RATE * 6) / 1000;
+    int16_t *pcm = heap_caps_malloc((size_t)total_frames * 2 * sizeof(int16_t),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pcm) return false;
+
+    for (int i = 0; i < total_frames; i++) {
+        float mix = 0.0f;
+        for (int v = 0; v < 4; v++) {
+            int di = i - voices[v].onset_frame;
+            if (di < 0) continue;
+            alarm_voice_t *vc = &voices[v];
+            float atk = (di < atk_frames) ? ((float)di / (float)atk_frames) : 1.0f;
+            float body = 0.54f * vc->im1
+                       + 0.18f * vc->imc
+                       + 0.21f * vc->im2 * vc->h2_e
+                       + 0.07f * vc->im3 * vc->h3_e;
+            mix += body * (atk * vc->env) * vc->gain;
+
+            float nr1 = vc->re1 * vc->c1 - vc->im1 * vc->s1; vc->im1 = vc->re1 * vc->s1 + vc->im1 * vc->c1; vc->re1 = nr1;
+            float nrc = vc->rec * vc->cc - vc->imc * vc->sc; vc->imc = vc->rec * vc->sc + vc->imc * vc->cc; vc->rec = nrc;
+            float nr2 = vc->re2 * vc->c2 - vc->im2 * vc->s2; vc->im2 = vc->re2 * vc->s2 + vc->im2 * vc->c2; vc->re2 = nr2;
+            float nr3 = vc->re3 * vc->c3 - vc->im3 * vc->s3; vc->im3 = vc->re3 * vc->s3 + vc->im3 * vc->c3; vc->re3 = nr3;
+            vc->env  *= vc->env_mul;
+            vc->h2_e *= vc->h2_mul;
+            vc->h3_e *= vc->h3_mul;
+        }
+        if (i > total_frames - 2400) {
+            mix *= (float)(total_frames - i) / 2400.0f;
+        }
+        if (mix > 0.95f) mix = 0.95f;
+        if (mix < -0.95f) mix = -0.95f;
+        /* Gentle companion chime level (~-6 dB vs full chime) so strong LRA takes center stage */
+        int16_t sample = (int16_t)(mix * 11500.0f);
+        pcm[i * 2]     = sample;
+        pcm[i * 2 + 1] = sample;
+    }
+
+    s_timer_alarm_pcm = pcm;
+    s_timer_alarm_frames = total_frames;
+    return true;
+}
+
 static void play_timer_done_chime(void)
 {
-    play_mono_pcm_clip(s_apple_success_pcm, APPLE_SUCCESS_PCM_FRAMES);
+    if (!s_spk_ready || !s_spk_dev || s_volume == 0 || s_ai_session) return;
+    if (!ensure_timer_alarm_pcm()) {
+        play_mono_pcm_clip(s_apple_success_pcm, APPLE_SUCCESS_PCM_FRAMES);
+        return;
+    }
+
+    const int chunk_frames = 480; /* 10ms chunks for instant zero-pop abort on tap/flip */
+    int done = 0;
+    while (done < s_timer_alarm_frames) {
+        if (s_alarm_abort || s_ai_session) {
+            /* 5ms smooth ramp-down to zero to eliminate any speaker pop */
+            int fade = s_timer_alarm_frames - done;
+            if (fade > 240) fade = 240;
+            for (int i = 0; i < fade; i++) {
+                float g = 1.0f - ((float)i / (float)fade);
+                int16_t s = (int16_t)((float)s_timer_alarm_pcm[(done + i) * 2] * g);
+                s_chime_buf[i * 2]     = s;
+                s_chime_buf[i * 2 + 1] = s;
+            }
+            if (fade > 0) {
+                esp_codec_dev_write(s_spk_dev, s_chime_buf, fade * 4);
+            }
+            break;
+        }
+        int todo = s_timer_alarm_frames - done;
+        if (todo > chunk_frames) todo = chunk_frames;
+        if (esp_codec_dev_write(s_spk_dev, &s_timer_alarm_pcm[done * 2], todo * 4) != ESP_CODEC_DEV_OK) {
+            break;
+        }
+        done += todo;
+    }
+
+    memset(s_chime_buf, 0, sizeof(s_chime_buf));
+    esp_codec_dev_write(s_spk_dev, s_chime_buf, sizeof(s_chime_buf));
 }
 
 esp_err_t bsp_audio_play_tone(uint16_t freq_hz, uint16_t dur_ms)
@@ -941,8 +1068,17 @@ esp_err_t bsp_audio_play_timer_done_async(void)
 {
     if (!s_audio_ev || !s_spk_ready || s_volume == 0) return ESP_ERR_INVALID_STATE;
     if (s_state != BSP_AUDIO_STATE_IDLE) return ESP_ERR_INVALID_STATE;
+    s_alarm_abort = false;
     xEventGroupSetBits(s_audio_ev, AUDIO_CMD_TIMER_DONE);
     return ESP_OK;
+}
+
+void bsp_audio_stop_timer_alarm(void)
+{
+    s_alarm_abort = true;
+    if (s_audio_ev) {
+        xEventGroupClearBits(s_audio_ev, AUDIO_CMD_TIMER_DONE);
+    }
 }
 
 esp_err_t bsp_audio_record_and_replay_async(uint32_t duration_ms)
@@ -1000,6 +1136,25 @@ void bsp_audio_ai_flush_silence(void)
         memset(s_ai_tx_48k, 0, 480 * 2 * sizeof(int16_t));
         esp_codec_dev_write(s_spk_dev, s_ai_tx_48k, 480 * 2 * sizeof(int16_t));
         xSemaphoreGive(s_tx_mux);
+    }
+}
+
+void bsp_audio_ai_flush_mic(void)
+{
+    if (!s_ai_session || !s_mic_ready || !s_mic_dev) return;
+    if (s_rx_mux && xSemaphoreTake(s_rx_mux, pdMS_TO_TICKS(150)) == pdTRUE) {
+        /* Drain 60ms (= full 6x10ms I2S RX DMA ring) of stale speaker TTS echo
+         * and reset DC blocker state before opening uplink mic to server VAD. */
+        const int drain_bytes = 1440 * 2 * sizeof(int16_t); /* 30ms @ 48kHz stereo */
+        for (int i = 0; i < 2; i++) {
+            if (esp_codec_dev_read(s_mic_dev, s_ai_rx_48k, drain_bytes) != ESP_CODEC_DEV_OK) {
+                break;
+            }
+        }
+        s_ai_dc_prev_x = 0;
+        s_ai_dc_prev_y = 0;
+        s_mic1_lvl = 0;
+        xSemaphoreGive(s_rx_mux);
     }
 }
 

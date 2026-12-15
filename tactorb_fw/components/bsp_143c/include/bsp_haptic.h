@@ -21,6 +21,7 @@ typedef enum {
     BSP_HAPTIC_TAP,         /* Button press: TICK waveform at 60% of master gain */
     BSP_HAPTIC_SUCCESS,     /* Result OK: Soft TICK then CLICK (rising) */
     BSP_HAPTIC_ERROR,       /* Rejected: three fading TICKs */
+    BSP_HAPTIC_ALARM,       /* Pomodoro / timer alert: strong resonant double-burst */
 } bsp_haptic_effect_t;
 
 /* Semantic aliases used by the UI layer. */
@@ -30,6 +31,7 @@ typedef enum {
 #define HAP_SUCCESS    BSP_HAPTIC_SUCCESS /* operation completed */
 #define HAP_ERROR      BSP_HAPTIC_ERROR   /* operation failed */
 #define HAP_IMPACT     BSP_HAPTIC_THUMP   /* heavy physical impact */
+#define HAP_ALARM      BSP_HAPTIC_ALARM   /* strong resonant tabletop timer alarm */
 
 typedef enum {
     BSP_HAPTIC_RAIL_5V0 = 0,   /* Legacy value, unavailable on AW86927 */

@@ -175,24 +175,31 @@ static void ring_sync_active_locked(void)
 
 static esp_err_t nvs_save_ring(void)
 {
+    wifi_keyring_t *snap = malloc(sizeof(*snap));
+    ESP_RETURN_ON_FALSE(snap != NULL, ESP_ERR_NO_MEM, TAG, "alloc keyring snap");
+
     nvs_handle_t h;
-    ESP_RETURN_ON_ERROR(nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h), TAG, "nvs_open");
-    wifi_keyring_t snap;
+    esp_err_t err = nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        free(snap);
+        return err;
+    }
     portENTER_CRITICAL(&s_lock);
-    snap = s_ring;
+    *snap = s_ring;
     portEXIT_CRITICAL(&s_lock);
 
-    esp_err_t err = nvs_set_blob(h, WIFI_NVS_KEY_RING, &snap, sizeof(snap));
-    if (err == ESP_OK && snap.count > 0 && snap.active_idx < snap.count) {
+    err = nvs_set_blob(h, WIFI_NVS_KEY_RING, snap, sizeof(*snap));
+    if (err == ESP_OK && snap->count > 0 && snap->active_idx < snap->count) {
         /* Mirror active network into legacy keys for backward compatibility */
-        nvs_set_str(h, WIFI_NVS_KEY_SSID, snap.items[snap.active_idx].ssid);
-        nvs_set_str(h, WIFI_NVS_KEY_PASS, snap.items[snap.active_idx].pass);
-    } else if (err == ESP_OK && snap.count == 0) {
+        nvs_set_str(h, WIFI_NVS_KEY_SSID, snap->items[snap->active_idx].ssid);
+        nvs_set_str(h, WIFI_NVS_KEY_PASS, snap->items[snap->active_idx].pass);
+    } else if (err == ESP_OK && snap->count == 0) {
         nvs_erase_key(h, WIFI_NVS_KEY_SSID);
         nvs_erase_key(h, WIFI_NVS_KEY_PASS);
     }
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    free(snap);
     return err;
 }
 
@@ -394,9 +401,21 @@ static void wifi_roam_pick_from_scan(void)
     uint16_t ap_num = 0;
     esp_wifi_scan_get_ap_num(&ap_num);
     if (ap_num > 16) ap_num = 16;
-    wifi_ap_record_t recs[16];
+
+    /* Allocate scan records on heap — NEVER on the 2-4KB sys_evt task stack! */
+    wifi_ap_record_t *recs = NULL;
     uint16_t fetch = ap_num;
-    if (fetch > 0) esp_wifi_scan_get_ap_records(&fetch, recs);
+    if (fetch > 0) {
+        recs = calloc(fetch, sizeof(wifi_ap_record_t));
+        if (recs) {
+            if (esp_wifi_scan_get_ap_records(&fetch, recs) != ESP_OK) {
+                fetch = 0;
+            }
+        } else {
+            esp_wifi_clear_ap_list();
+            fetch = 0;
+        }
+    }
 
     int best_idx = -1;
     int best_rssi = -127;
@@ -419,6 +438,7 @@ static void wifi_roam_pick_from_scan(void)
         ring_sync_active_locked();
     }
     portEXIT_CRITICAL(&s_lock);
+    free(recs);
 
     if (best_idx >= 0) {
         ESP_LOGI(TAG, "Auto-roaming to remembered Wi-Fi '%s'", s_saved_ssid);
@@ -482,6 +502,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
                 wifi_scan_config_t scfg = { .show_hidden = false };
                 if (esp_wifi_scan_start(&scfg, false) != ESP_OK) {
                     s_roam_scan_active = false;
+                    portENTER_CRITICAL(&s_lock);
+                    if (s_st.state != BSP_WIFI_STATE_PORTAL) {
+                        s_st.state = BSP_WIFI_STATE_FAILED;
+                        snprintf(s_st.status_msg, sizeof(s_st.status_msg), "连接失败");
+                    }
+                    portEXIT_CRITICAL(&s_lock);
                 }
             }
         }
@@ -707,12 +733,25 @@ static esp_err_t http_scan_get(httpd_req_t *req)
     esp_wifi_scan_get_ap_num(&ap_num);
     if (ap_num > 12) ap_num = 12;
 
-    wifi_ap_record_t recs[12];
+    wifi_ap_record_t *recs = NULL;
     uint16_t fetch = ap_num;
-    if (fetch > 0) esp_wifi_scan_get_ap_records(&fetch, recs);
+    if (fetch > 0) {
+        recs = calloc(fetch, sizeof(wifi_ap_record_t));
+        if (recs) {
+            if (esp_wifi_scan_get_ap_records(&fetch, recs) != ESP_OK) {
+                fetch = 0;
+            }
+        } else {
+            esp_wifi_clear_ap_list();
+            fetch = 0;
+        }
+    }
 
     char *json = malloc(1024);
-    if (!json) return httpd_resp_send_500(req);
+    if (!json) {
+        free(recs);
+        return httpd_resp_send_500(req);
+    }
     size_t pos = 0;
     json[pos++] = '[';
     bool first = true;
@@ -734,6 +773,7 @@ static esp_err_t http_scan_get(httpd_req_t *req)
         pos += (size_t)n;
         first = false;
     }
+    free(recs);
     json[pos++] = ']';
     json[pos] = '\0';
 
@@ -751,29 +791,34 @@ static void portal_stop_timer_cb(void *arg)
 
 static esp_err_t http_saved_get(httpd_req_t *req)
 {
-    wifi_keyring_t snap;
+    wifi_keyring_t *snap = malloc(sizeof(*snap));
+    char *json = malloc(768);
+    if (!snap || !json) {
+        free(snap);
+        free(json);
+        return httpd_resp_send_500(req);
+    }
     portENTER_CRITICAL(&s_lock);
-    snap = s_ring;
+    *snap = s_ring;
     portEXIT_CRITICAL(&s_lock);
 
-    char *json = malloc(768);
-    if (!json) return httpd_resp_send_500(req);
     size_t pos = 0;
     json[pos++] = '[';
-    for (uint8_t i = 0; i < snap.count; i++) {
+    for (uint8_t i = 0; i < snap->count; i++) {
         char esc[68];
         size_t ep = 0;
-        for (size_t k = 0; snap.items[i].ssid[k] && ep + 2 < sizeof(esc); k++) {
-            char c = snap.items[i].ssid[k];
+        for (size_t k = 0; snap->items[i].ssid[k] && ep + 2 < sizeof(esc); k++) {
+            char c = snap->items[i].ssid[k];
             if (c == '"' || c == '\\') esc[ep++] = '\\';
             esc[ep++] = c;
         }
         esc[ep] = '\0';
         int n = snprintf(json + pos, 768 - pos, "%s{\"s\":\"%s\",\"cur\":%s}",
-                         i == 0 ? "" : ",", esc, (i == snap.active_idx) ? "true" : "false");
+                         i == 0 ? "" : ",", esc, (i == snap->active_idx) ? "true" : "false");
         if (n < 0 || pos + (size_t)n >= 766) break;
         pos += (size_t)n;
     }
+    free(snap);
     json[pos++] = ']';
     json[pos] = '\0';
     httpd_resp_set_type(req, "application/json");

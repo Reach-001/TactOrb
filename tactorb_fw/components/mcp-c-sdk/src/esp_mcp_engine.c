@@ -1768,8 +1768,46 @@ static esp_err_t esp_mcp_tool_args_cb(const esp_mcp_property_t *property, void *
 {
     esp_mcp_property_foreach_ctx_t *ctx = (esp_mcp_property_foreach_ctx_t *)arg;
     const char *name = property->name;
-    cJSON *value = cJSON_GetObjectItem(ctx->arg, name);
-    if (!value) {
+    cJSON *value = ctx->arg ? cJSON_GetObjectItem(ctx->arg, name) : NULL;
+    if (!value || cJSON_IsNull(value)) {
+        if (property->has_default_value) {
+            esp_mcp_property_t *def_prop = NULL;
+            switch (property->type) {
+            case ESP_MCP_PROPERTY_TYPE_BOOLEAN:
+                def_prop = esp_mcp_property_create_with_bool(name, property->default_value.bool_value);
+                break;
+            case ESP_MCP_PROPERTY_TYPE_INTEGER:
+                def_prop = esp_mcp_property_create_with_int(name, property->default_value.int_value);
+                break;
+            case ESP_MCP_PROPERTY_TYPE_FLOAT:
+                def_prop = esp_mcp_property_create_with_float(name, property->default_value.float_value);
+                break;
+            case ESP_MCP_PROPERTY_TYPE_STRING:
+                def_prop = esp_mcp_property_create_with_string(name, property->default_value.string_value ? property->default_value.string_value : "");
+                break;
+            case ESP_MCP_PROPERTY_TYPE_ARRAY:
+                def_prop = esp_mcp_property_create_with_array(name, property->default_value.string_value ? property->default_value.string_value : "[]");
+                break;
+            case ESP_MCP_PROPERTY_TYPE_OBJECT:
+                def_prop = esp_mcp_property_create_with_object(name, property->default_value.string_value ? property->default_value.string_value : "{}");
+                break;
+            default:
+                break;
+            }
+            if (!def_prop) {
+                ctx->has_error = true;
+                ESP_LOGE(TAG, "tools/call: Failed to create default property for argument: %s", name);
+                return ESP_ERR_NO_MEM;
+            }
+            esp_err_t add_ret = esp_mcp_property_list_add_property(ctx->list, def_prop);
+            if (add_ret != ESP_OK) {
+                esp_mcp_property_destroy(def_prop);
+                ctx->has_error = true;
+                ESP_LOGE(TAG, "tools/call: Failed to add default argument property: %s", name);
+                return add_ret;
+            }
+            return ESP_OK;
+        }
         ctx->has_error = true;
         ESP_LOGE(TAG, "tools/call: Missing argument: %s", name);
         return ESP_ERR_INVALID_ARG;
@@ -1777,33 +1815,61 @@ static esp_err_t esp_mcp_tool_args_cb(const esp_mcp_property_t *property, void *
 
     esp_mcp_property_t *new_prop = NULL;
     if (property->type == ESP_MCP_PROPERTY_TYPE_BOOLEAN) {
-        new_prop = esp_mcp_property_create_with_bool(name, value->valueint == 1);
+        bool bval = false;
+        if (cJSON_IsBool(value)) {
+            bval = cJSON_IsTrue(value);
+        } else if (cJSON_IsNumber(value)) {
+            bval = (value->valueint != 0);
+        } else if (cJSON_IsString(value) && value->valuestring) {
+            const char *s = value->valuestring;
+            bval = (!strcmp(s, "true") || !strcmp(s, "TRUE") || !strcmp(s, "True") || !strcmp(s, "1"));
+        }
+        new_prop = esp_mcp_property_create_with_bool(name, bval);
     } else if (property->type == ESP_MCP_PROPERTY_TYPE_INTEGER) {
-        if (!cJSON_IsNumber(value) || value->valuedouble != (double)value->valueint) {
+        int int_value = 0;
+        if (cJSON_IsNumber(value)) {
+            double d = value->valuedouble;
+            int_value = (int)(d >= 0.0 ? (d + 0.5) : (d - 0.5));
+        } else if (cJSON_IsString(value) && value->valuestring && value->valuestring[0]) {
+            char *endp = NULL;
+            long parsed = strtol(value->valuestring, &endp, 10);
+            if (!endp || endp == value->valuestring) {
+                ctx->has_error = true;
+                ESP_LOGE(TAG, "tools/call: Argument %s must be an integer (got '%s')", name, value->valuestring);
+                return ESP_ERR_INVALID_ARG;
+            }
+            int_value = (int)parsed;
+        } else {
             ctx->has_error = true;
             ESP_LOGE(TAG, "tools/call: Argument %s must be an integer", name);
             return ESP_ERR_INVALID_ARG;
         }
-        int int_value = value->valueint;
         if (property->has_range) {
-            if (int_value < property->min_value || int_value > property->max_value) {
-                ESP_LOGE(TAG, "tools/call: Integer argument %s (%d) is out of range [%d, %d]",
-                         name, int_value, property->min_value, property->max_value);
-                ctx->has_error = true;
-                return ESP_ERR_INVALID_ARG;
+            if (int_value < property->min_value) {
+                ESP_LOGW(TAG, "tools/call: Clamping integer argument %s (%d -> %d)", name, int_value, property->min_value);
+                int_value = property->min_value;
+            } else if (int_value > property->max_value) {
+                ESP_LOGW(TAG, "tools/call: Clamping integer argument %s (%d -> %d)", name, int_value, property->max_value);
+                int_value = property->max_value;
             }
         }
         new_prop = esp_mcp_property_create_with_int(name, int_value);
     } else if (property->type == ESP_MCP_PROPERTY_TYPE_FLOAT) {
-        float float_value = (float)value->valuedouble;
+        float float_value = cJSON_IsNumber(value) ? (float)value->valuedouble
+                          : (cJSON_IsString(value) && value->valuestring ? strtof(value->valuestring, NULL) : 0.0f);
         new_prop = esp_mcp_property_create_with_float(name, float_value);
     } else if (property->type == ESP_MCP_PROPERTY_TYPE_STRING) {
-        if (!value->valuestring) {
+        if (cJSON_IsString(value) && value->valuestring) {
+            new_prop = esp_mcp_property_create_with_string(name, value->valuestring);
+        } else if (cJSON_IsNumber(value)) {
+            char nbuf[32];
+            snprintf(nbuf, sizeof(nbuf), "%g", value->valuedouble);
+            new_prop = esp_mcp_property_create_with_string(name, nbuf);
+        } else {
             ctx->has_error = true;
             ESP_LOGE(TAG, "tools/call: String argument is null: %s", name);
             return ESP_ERR_INVALID_ARG;
         }
-        new_prop = esp_mcp_property_create_with_string(name, value->valuestring);
     } else if (property->type == ESP_MCP_PROPERTY_TYPE_ARRAY) {
         char *value_str = cJSON_PrintUnformatted(value);
         if (!value_str) {
@@ -2006,45 +2072,42 @@ static void esp_mcp_tool_task_worker(void *arg)
         goto cleanup;
     }
 
-    if (args_obj && cJSON_IsObject(args_obj)) {
-        if (!tool->properties) {
-            ESP_LOGW(TAG, "tools/call: tool %s has no property schema", ctx->tool_name);
-            if (cJSON_GetArraySize(args_obj) > 0) {
-                ESP_LOGE(TAG, "tools/call: arguments provided but tool has no properties: %s", ctx->tool_name);
-                result = esp_mcp_build_error_json(MCP_ERROR_CODE_INVALID_PARAMS,
-                                                  MCP_ERROR_MESSAGE_INVALID_PARAMS,
-                                                  "tools/call",
-                                                  "params.arguments",
-                                                  "params.arguments",
-                                                  NULL);
-                if (result) {
-                    (void)esp_mcp_task_set_result_json(ctx->task, result, true);
-                }
-                (void)esp_mcp_task_set_status(ctx->task, ESP_MCP_TASK_FAILED, "Invalid arguments");
-                goto cleanup;
+    if (!tool->properties) {
+        if (args_obj && cJSON_IsObject(args_obj) && cJSON_GetArraySize(args_obj) > 0) {
+            ESP_LOGE(TAG, "tools/call: arguments provided but tool has no properties: %s", ctx->tool_name);
+            result = esp_mcp_build_error_json(MCP_ERROR_CODE_INVALID_PARAMS,
+                                              MCP_ERROR_MESSAGE_INVALID_PARAMS,
+                                              "tools/call",
+                                              "params.arguments",
+                                              "params.arguments",
+                                              NULL);
+            if (result) {
+                (void)esp_mcp_task_set_result_json(ctx->task, result, true);
             }
-        } else {
-            esp_mcp_property_foreach_ctx_t args_ctx = {
-                .list = arguments,
-                .callback = esp_mcp_tool_args_cb,
-                .arg = (void *)args_obj,
-                .has_error = false
-            };
+            (void)esp_mcp_task_set_status(ctx->task, ESP_MCP_TASK_FAILED, "Invalid arguments");
+            goto cleanup;
+        }
+    } else {
+        esp_mcp_property_foreach_ctx_t args_ctx = {
+            .list = arguments,
+            .callback = esp_mcp_tool_args_cb,
+            .arg = (void *)((args_obj && cJSON_IsObject(args_obj)) ? args_obj : NULL),
+            .has_error = false
+        };
 
-            esp_err_t foreach_ret = esp_mcp_property_list_foreach(tool->properties, &args_ctx);
-            if (foreach_ret != ESP_OK || args_ctx.has_error) {
-                result = esp_mcp_build_error_json(MCP_ERROR_CODE_INVALID_PARAMS,
-                                                  MCP_ERROR_MESSAGE_INVALID_PARAMS,
-                                                  "tools/call",
-                                                  "params.arguments",
-                                                  "params.arguments",
-                                                  NULL);
-                if (result) {
-                    (void)esp_mcp_task_set_result_json(ctx->task, result, true);
-                }
-                (void)esp_mcp_task_set_status(ctx->task, ESP_MCP_TASK_FAILED, "Invalid arguments");
-                goto cleanup;
+        esp_err_t foreach_ret = esp_mcp_property_list_foreach(tool->properties, &args_ctx);
+        if (foreach_ret != ESP_OK || args_ctx.has_error) {
+            result = esp_mcp_build_error_json(MCP_ERROR_CODE_INVALID_PARAMS,
+                                              MCP_ERROR_MESSAGE_INVALID_PARAMS,
+                                              "tools/call",
+                                              "params.arguments",
+                                              "params.arguments",
+                                              NULL);
+            if (result) {
+                (void)esp_mcp_task_set_result_json(ctx->task, result, true);
             }
+            (void)esp_mcp_task_set_status(ctx->task, ESP_MCP_TASK_FAILED, "Invalid arguments");
+            goto cleanup;
         }
     }
     if (esp_mcp_task_simulate_checkpoint_work(ctx->task, args_obj)) {
@@ -2249,28 +2312,25 @@ static esp_err_t esp_mcp_do_tool_call(esp_mcp_t *mcp, const cJSON *id, const cha
 
     esp_mcp_property_list_t *arguments = esp_mcp_property_list_create();
     if (arguments) {
-        if (tool_arguments && cJSON_IsObject(tool_arguments)) {
-            if (!tool->properties) {
-                ESP_LOGW(TAG, "tools/call: tool %s has no property schema", tool_name);
-                if (cJSON_GetArraySize((cJSON *)tool_arguments) > 0) {
-                    ESP_LOGE(TAG, "tools/call: arguments provided but tool has no properties: %s", tool_name);
-                    esp_mcp_property_list_destroy(arguments);
-                    return esp_mcp_reply_invalid_params(mcp, id, "tools/call", "params.arguments", "params.arguments");
-                }
-            } else {
-                esp_mcp_property_foreach_ctx_t args_ctx = {
-                    .list = arguments,
-                    .callback = esp_mcp_tool_args_cb,
-                    .arg = (void *)tool_arguments,
-                    .has_error = false
-                };
+        if (!tool->properties) {
+            if (tool_arguments && cJSON_IsObject(tool_arguments) && cJSON_GetArraySize((cJSON *)tool_arguments) > 0) {
+                ESP_LOGE(TAG, "tools/call: arguments provided but tool has no properties: %s", tool_name);
+                esp_mcp_property_list_destroy(arguments);
+                return esp_mcp_reply_invalid_params(mcp, id, "tools/call", "params.arguments", "params.arguments");
+            }
+        } else {
+            esp_mcp_property_foreach_ctx_t args_ctx = {
+                .list = arguments,
+                .callback = esp_mcp_tool_args_cb,
+                .arg = (void *)((tool_arguments && cJSON_IsObject(tool_arguments)) ? tool_arguments : NULL),
+                .has_error = false
+            };
 
-                esp_err_t foreach_ret = esp_mcp_property_list_foreach(tool->properties, &args_ctx);
-                if (foreach_ret != ESP_OK || args_ctx.has_error) {
-                    ESP_LOGE(TAG, "tools/call: Failed to process tool arguments");
-                    esp_mcp_property_list_destroy(arguments);
-                    return esp_mcp_reply_invalid_params(mcp, id, "tools/call", "params.arguments", "params.arguments");
-                }
+            esp_err_t foreach_ret = esp_mcp_property_list_foreach(tool->properties, &args_ctx);
+            if (foreach_ret != ESP_OK || args_ctx.has_error) {
+                ESP_LOGE(TAG, "tools/call: Failed to process tool arguments");
+                esp_mcp_property_list_destroy(arguments);
+                return esp_mcp_reply_invalid_params(mcp, id, "tools/call", "params.arguments", "params.arguments");
             }
         }
 
@@ -2317,6 +2377,9 @@ static esp_err_t esp_mcp_handle_tools_call(esp_mcp_t *mcp, const cJSON *params, 
     }
 
     cJSON *tool_arguments = cJSON_GetObjectItem(params, "arguments");
+    if (tool_arguments != NULL && cJSON_IsNull(tool_arguments)) {
+        tool_arguments = NULL;
+    }
     if (tool_arguments != NULL && !cJSON_IsObject(tool_arguments)) {
         ESP_LOGE(TAG, "tools/call: Invalid arguments");
         return esp_mcp_reply_invalid_params(mcp, id, "tools/call", "params.arguments", "params.arguments");
@@ -3982,7 +4045,23 @@ static esp_err_t esp_mcp_parse_json_message(esp_mcp_t *mcp, const cJSON *json)
         return ESP_ERR_INVALID_ARG;
     }
     const char *request_session = esp_mcp_request_session_or_default(mcp);
-    if (esp_mcp_is_duplicate_request_id(mcp, request_session, request_id_str)) {
+    if (strcmp(method_str, "initialize") == 0) {
+        /* A new initialize begins a fresh logical session (e.g. WebSocket reconnect where
+         * the client resets JSON-RPC id=1,2,...); clear prior session request IDs BEFORE
+         * duplicate-ID checking so reconnects never fail with ESP_ERR_INVALID_STATE. */
+        esp_mcp_req_id_lock(mcp);
+        for (size_t i = 0; i < (sizeof(mcp->recent_request_ids) / sizeof(mcp->recent_request_ids[0])); ++i) {
+            if (mcp->recent_request_ids[i].used &&
+                    strcmp(mcp->recent_request_ids[i].session_id, request_session) == 0) {
+                mcp->recent_request_ids[i].used = false;
+                mcp->recent_request_ids[i].session_id[0] = '\0';
+                mcp->recent_request_ids[i].request_id[0] = '\0';
+            }
+        }
+        esp_mcp_req_id_unlock(mcp);
+    } else if (esp_mcp_is_duplicate_request_id(mcp, request_session, request_id_str)) {
+        ESP_LOGW(TAG, "Duplicate request id '%s' for method %s in session %s",
+                 request_id_str, method_str, request_session);
         esp_mcp_reply_invalid_request_with_reason(mcp, id, method_str, "duplicate request id in session");
         return ESP_ERR_INVALID_STATE;
     }

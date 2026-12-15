@@ -79,6 +79,9 @@ LV_FONT_DECLARE(tactorb_num88);
 #define OVERSCROLL_MAX      0.65f
 #define OVERSCROLL_DAMP     0.28f
 
+#define FOCUS_ALARM_PERIOD_MS  2100U  /* Rhythmic beat cadence (2.1s/beat) */
+#define FOCUS_ALARM_MAX_BEATS  14     /* ~30s total auto-timeout if unattended */
+
 /* TactOrb Ceramic OLED (Apple Precision Chassis x Google M3 Warm Macaron) Focus Tokens */
 #define COL_FOCUS_CONT      0x161618  /* Apple anodized dark ceramic */
 #define COL_FOCUS_CONT_PR   0x242428  /* Pressed ceramic */
@@ -175,11 +178,22 @@ static lv_obj_t *s_card_focus = NULL;
 static lv_obj_t *s_card_rest = NULL;
 static lv_obj_t *s_btn_bot = NULL;
 static lv_obj_t *s_blob = NULL;
+static lv_obj_t *s_done_ring = NULL;
+static lv_obj_t *s_done_ripple = NULL;
+static lv_obj_t *s_done_sub_lbl = NULL;
 static lv_obj_t *s_time_lbl = NULL;
 static lv_obj_t *s_arc = NULL;
 static lv_timer_t *s_phys_timer = NULL;
 
+static bool s_alarm_active = false;
+static bool s_just_finished = false;
+static int s_alarm_beats_left = 0;
+static uint32_t s_alarm_next_beat_ms = 0;
+static lv_timer_t *s_alarm_timer = NULL;
+
 static void build_view(void);
+static void focus_alarm_stop(bool stop_audio);
+static void trigger_done_visual_pulse(void);
 void app_ui_focus_tick(void);
 
 static float clampf(float v, float lo, float hi)
@@ -201,6 +215,31 @@ static void anim_y_cb(void *var, int32_t v) { lv_obj_set_y((lv_obj_t *)var, (lv_
 static void anim_w_cb(void *var, int32_t v) { lv_obj_set_width((lv_obj_t *)var, (lv_coord_t)v); }
 static void anim_h_cb(void *var, int32_t v) { lv_obj_set_height((lv_obj_t *)var, (lv_coord_t)v); }
 static void anim_r_cb(void *var, int32_t v) { lv_obj_set_style_radius((lv_obj_t *)var, (lv_coord_t)v, 0); }
+
+static void alarm_ring_anim_cb(void *var, int32_t v)
+{
+    lv_obj_t *o = (lv_obj_t *)var;
+    /* v: 0 (peak flash) -> 1000 (settled glow) */
+    lv_opa_t opa = (lv_opa_t)(255 - ((255 - 56) * v) / 1000);
+    int bw = 12 - (7 * v) / 1000;
+    if (bw < 5) bw = 5;
+    lv_obj_set_style_border_opa(o, opa, 0);
+    lv_obj_set_style_border_width(o, bw, 0);
+}
+
+static void alarm_ripple_anim_cb(void *var, int32_t v)
+{
+    lv_obj_t *o = (lv_obj_t *)var;
+    /* v: 0 -> 1000: expands concentric halo from card rim to circular bezel */
+    int d = 264 + ((452 - 264) * v) / 1000;
+    int bw = 6 - (4 * v) / 1000;
+    if (bw < 2) bw = 2;
+    lv_opa_t opa = (lv_opa_t)(230 - (230 * v) / 1000);
+    lv_obj_set_size(o, d, d);
+    lv_obj_set_pos(o, 233 - d / 2, 233 - d / 2);
+    lv_obj_set_style_border_width(o, bw, 0);
+    lv_obj_set_style_border_opa(o, opa, 0);
+}
 
 static void start_anim(lv_obj_t *obj, lv_anim_exec_xcb_t cb,
                        int32_t from, int32_t to, uint32_t ms,
@@ -542,10 +581,111 @@ static void on_home_container_clicked(lv_event_t *e)
     start_anim(s_btn_bot, anim_y_cb, BOT_MASK_Y, PICK_MASK_Y, 260, lv_anim_path_ease_out, NULL);
 }
 
+/* ---- Completion Alarm Engine (Synced Warm-Glass Chord + Triple Haptic + OLED Halo) ---- */
+
+static void trigger_done_visual_pulse(void)
+{
+    if (!s_root || s_built_rstate != RSTATE_DONE) return;
+    if (s_done_ring) {
+        lv_anim_del(s_done_ring, alarm_ring_anim_cb);
+        start_anim(s_done_ring, alarm_ring_anim_cb, 0, 1000, 1150, lv_anim_path_ease_out, NULL);
+    }
+    if (s_done_ripple) {
+        lv_obj_clear_flag(s_done_ripple, LV_OBJ_FLAG_HIDDEN);
+        lv_anim_del(s_done_ripple, alarm_ripple_anim_cb);
+        start_anim(s_done_ripple, alarm_ripple_anim_cb, 0, 1000, 920, lv_anim_path_ease_out, NULL);
+    }
+}
+
+static void focus_alarm_settle_visuals(void)
+{
+    if (!s_root || s_built_rstate != RSTATE_DONE) return;
+    if (s_done_ring) {
+        lv_anim_del(s_done_ring, alarm_ring_anim_cb);
+        lv_obj_set_style_border_width(s_done_ring, 4, 0);
+        lv_obj_set_style_border_opa(s_done_ring, LV_OPA_30, 0);
+    }
+    if (s_done_ripple) {
+        lv_anim_del(s_done_ripple, alarm_ripple_anim_cb);
+        lv_obj_add_flag(s_done_ripple, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_blob) {
+        lv_obj_set_style_border_opa(s_blob, LV_OPA_20, 0);
+    }
+    if (s_done_sub_lbl) {
+        uint32_t sub_col = s_resting ? COL_REST_TITLE : COL_FOCUS_DONE_SUB;
+        lv_label_set_text(s_done_sub_lbl, s_resting ? "准备好了，继续专注" : "做得不错，休息一下");
+        lv_obj_set_style_text_color(s_done_sub_lbl, lv_color_hex(sub_col), 0);
+    }
+}
+
+static void focus_alarm_stop(bool stop_audio)
+{
+    bool was_active = s_alarm_active;
+    s_alarm_active = false;
+    s_alarm_beats_left = 0;
+    if (s_alarm_timer) {
+        lv_timer_del(s_alarm_timer);
+        s_alarm_timer = NULL;
+    }
+    if (stop_audio) {
+        bsp_audio_stop_timer_alarm();
+    }
+    if (was_active) {
+        focus_alarm_settle_visuals();
+    }
+}
+
+static void alarm_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (!s_alarm_active || !s_done) {
+        focus_alarm_stop(false);
+        return;
+    }
+    uint32_t now = lv_tick_get();
+
+    if ((int32_t)(now - s_alarm_next_beat_ms) >= 0) {
+        if (s_alarm_beats_left <= 0) {
+            focus_alarm_stop(false);
+            return;
+        }
+        s_alarm_beats_left--;
+        s_alarm_next_beat_ms = now + FOCUS_ALARM_PERIOD_MS;
+
+        /* Strong resonant double-burst tabletop vibration + gentle 4-note glass chord + OLED halo */
+        bsp_haptic_play_async(HAP_ALARM);
+        bsp_audio_play_timer_done_async();
+        trigger_done_visual_pulse();
+    }
+}
+
+static void focus_alarm_start(void)
+{
+    focus_alarm_stop(true);
+    s_alarm_active = true;
+    s_alarm_beats_left = FOCUS_ALARM_MAX_BEATS;
+    s_alarm_next_beat_ms = lv_tick_get(); /* Fire beat #1 immediately */
+    s_alarm_timer = lv_timer_create(alarm_timer_cb, 40, NULL);
+    /* Trigger beat #1 synchronously on transition so there is zero latency */
+    alarm_timer_cb(s_alarm_timer);
+}
+
+static void on_done_card_clicked(lv_event_t *e)
+{
+    (void)e;
+    if (s_alarm_active) {
+        focus_alarm_stop(true);
+        bsp_haptic_play_async(HAP_TAP);
+    }
+}
+
 /* ---- Timer Controls ---- */
 
 static void start_phase(bool rest_phase)
 {
+    focus_alarm_stop(true);
+    s_just_finished = false;
     s_wheels[0].coasting = false;
     s_wheels[1].coasting = false;
     s_wheels[0].pos = (float)s_wheels[0].val;
@@ -590,6 +730,8 @@ static void on_picker_done_clicked(lv_event_t *e)
 static void on_stop_clicked(lv_event_t *e)
 {
     (void)e;
+    focus_alarm_stop(true);
+    s_just_finished = false;
     s_running = false;
     s_done = false;
     s_view = FVIEW_HOME;
@@ -631,6 +773,8 @@ static void clear_widget_refs(void)
     if (s_card_rest) lv_anim_del(s_card_rest, NULL);
     if (s_btn_bot) lv_anim_del(s_btn_bot, NULL);
     if (s_blob) lv_anim_del(s_blob, NULL);
+    if (s_done_ring) lv_anim_del(s_done_ring, NULL);
+    if (s_done_ripple) lv_anim_del(s_done_ripple, NULL);
     if (s_phys_timer) {
         lv_timer_del(s_phys_timer);
         s_phys_timer = NULL;
@@ -639,6 +783,9 @@ static void clear_widget_refs(void)
     s_card_rest = NULL;
     s_btn_bot = NULL;
     s_blob = NULL;
+    s_done_ring = NULL;
+    s_done_ripple = NULL;
+    s_done_sub_lbl = NULL;
     s_time_lbl = NULL;
     s_arc = NULL;
     s_built_rstate = RSTATE_NONE;
@@ -968,7 +1115,10 @@ static void build_view(void)
                                               rbg, rpr, on_pause_resume_clicked, NULL);
             add_play_text_row(res_btn, "继续", 34, rfg);
         } else {
-            /* Stage Done State: Organic breathing M3 Expressive blob + Edge-Hugging next phase */
+            /* Stage Done State:
+             * - Outer bezel pulsing halo + beat-synced radar ripple wave
+             * - Tap-to-silence organic breathing card (✓ + title + hint/subtitle)
+             * - Symmetrical split-arc edge-hugging wedges: Left "结束" | Right "▶ 休息/专注" */
             bool next_is_rest = !s_resting;
             uint32_t blob_col = s_resting ? COL_REST_CONT   : COL_FOCUS_CONT;
             uint32_t chk_col  = s_resting ? COL_REST_BTN    : COL_FOCUS_BTN;
@@ -978,23 +1128,55 @@ static void build_view(void)
             uint32_t nbtn_pr  = next_is_rest ? COL_REST_BTN_PR  : COL_FOCUS_BTN_PR;
             uint32_t nbtn_fg  = next_is_rest ? COL_REST_ON_BTN  : COL_FOCUS_ON_BTN;
 
-            /* Large organic breathing M3 Expressive blob enclosing ✓ + title + subtitle */
+            /* 1. Outer circular bezel halo ring */
+            s_done_ring = lv_obj_create(s_root);
+            lv_obj_set_size(s_done_ring, 454, 454);
+            lv_obj_set_pos(s_done_ring, 6, 6);
+            lv_obj_set_style_radius(s_done_ring, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(s_done_ring, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_color(s_done_ring, lv_color_hex(chk_col), 0);
+            lv_obj_set_style_border_width(s_done_ring, s_alarm_active ? 10 : 4, 0);
+            lv_obj_set_style_border_opa(s_done_ring, s_alarm_active ? LV_OPA_COVER : LV_OPA_30, 0);
+            lv_obj_set_style_shadow_width(s_done_ring, 0, 0);
+            lv_obj_clear_flag(s_done_ring, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+            /* 2. Beat-synced expanding radar ripple ring */
+            s_done_ripple = lv_obj_create(s_root);
+            lv_obj_set_size(s_done_ripple, 264, 264);
+            lv_obj_set_pos(s_done_ripple, 233 - 132, 233 - 132);
+            lv_obj_set_style_radius(s_done_ripple, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(s_done_ripple, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_color(s_done_ripple, lv_color_hex(chk_col), 0);
+            lv_obj_set_style_border_width(s_done_ripple, 5, 0);
+            lv_obj_set_style_border_opa(s_done_ripple, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_shadow_width(s_done_ripple, 0, 0);
+            lv_obj_clear_flag(s_done_ripple, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+            if (!s_alarm_active) {
+                lv_obj_add_flag(s_done_ripple, LV_OBJ_FLAG_HIDDEN);
+            }
+
+            /* 3. Center organic breathing card (tap to silence alarm immediately) */
             s_blob = lv_obj_create(s_root);
-            lv_obj_set_size(s_blob, 268, 254);
-            lv_obj_set_pos(s_blob, 99, 54);
-            lv_obj_set_style_radius(s_blob, 126, 0);
+            lv_obj_set_size(s_blob, 264, 238);
+            lv_obj_set_pos(s_blob, 101, 56);
+            lv_obj_set_style_radius(s_blob, 120, 0);
             lv_obj_set_style_bg_color(s_blob, lv_color_hex(blob_col), 0);
+            lv_obj_set_style_bg_color(s_blob, lv_color_hex(COL_FOCUS_CONT_PR), LV_STATE_PRESSED);
             lv_obj_set_style_bg_opa(s_blob, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_width(s_blob, 0, 0);
+            lv_obj_set_style_border_color(s_blob, lv_color_hex(chk_col), 0);
+            lv_obj_set_style_border_width(s_blob, 2, 0);
+            lv_obj_set_style_border_opa(s_blob, s_alarm_active ? LV_OPA_50 : LV_OPA_20, 0);
             lv_obj_set_style_shadow_width(s_blob, 0, 0);
             lv_obj_set_style_pad_all(s_blob, 0, 0);
-            lv_obj_clear_flag(s_blob, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(s_blob, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_clear_flag(s_blob, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_event_cb(s_blob, on_done_card_clicked, LV_EVENT_CLICKED, NULL);
 
             lv_anim_t ab;
             lv_anim_init(&ab);
             lv_anim_set_var(&ab, s_blob);
             lv_anim_set_exec_cb(&ab, anim_r_cb);
-            lv_anim_set_values(&ab, 126, 84);
+            lv_anim_set_values(&ab, 120, 82);
             lv_anim_set_time(&ab, 2000);
             lv_anim_set_playback_time(&ab, 2000);
             lv_anim_set_repeat_count(&ab, LV_ANIM_REPEAT_INFINITE);
@@ -1005,21 +1187,58 @@ static void build_view(void)
             lv_label_set_text(chk, LV_SYMBOL_OK);
             lv_obj_set_style_text_font(chk, UI_FONT_TIME, 0);
             lv_obj_set_style_text_color(chk, lv_color_hex(chk_col), 0);
-            lv_obj_align(chk, LV_ALIGN_TOP_MID, 0, 42);
+            lv_obj_align(chk, LV_ALIGN_TOP_MID, 0, 32);
+            lv_obj_clear_flag(chk, LV_OBJ_FLAG_CLICKABLE);
 
             make_text(s_blob, s_resting ? "休息完成" : "专注完成",
-                      14, 122, 240, UI_FONT_CN_TITLE, lv_color_hex(ttl_col));
-            make_text(s_blob, s_resting ? "准备好了，继续专注" : "做得不错，休息一下",
-                      14, 168, 240, UI_FONT_CN_CAPTION, lv_color_hex(sub_col));
+                      12, 102, 240, UI_FONT_CN_TITLE, lv_color_hex(ttl_col));
+            s_done_sub_lbl = make_text(
+                s_blob,
+                s_alarm_active ? "轻点或翻转停止提醒"
+                               : (s_resting ? "准备好了，继续专注" : "做得不错，休息一下"),
+                12, 152, 240, UI_FONT_CN_CAPTION,
+                lv_color_hex(s_alarm_active ? chk_col : sub_col));
 
-            lv_obj_t *next_btn = make_mask_btn(s_root, &focus_mask_bot_dsc,
-                                               BOT_MASK_X, BOT_MASK_Y,
-                                               nbtn_bg, nbtn_pr, on_pause_resume_clicked, NULL);
-            lv_obj_t *nl = lv_label_create(next_btn);
-            lv_label_set_text(nl, next_is_rest ? "开始休息" : "开始专注");
-            lv_obj_set_style_text_font(nl, UI_FONT_CN_BODY, 0);
-            lv_obj_set_style_text_color(nl, lv_color_hex(nbtn_fg), 0);
-            lv_obj_align(nl, LV_ALIGN_TOP_MID, 0, 34);
+            /* 4. Bottom symmetrical split-arc edge-hugging wedges: Left "结束" | Right "▶ 休息/专注" */
+            lv_obj_t *end_wedge = make_mask_btn(s_root, &focus_mask_run_l_dsc,
+                                                RUN_L_MASK_X, RUN_L_MASK_Y,
+                                                COL_FOCUS_STOP_BG, COL_PAUSE_BTN_PR,
+                                                on_stop_clicked, NULL);
+            lv_obj_t *elbl = lv_label_create(end_wedge);
+            lv_label_set_text(elbl, "结束");
+            lv_obj_set_style_text_font(elbl, UI_FONT_CN_BODY, 0);
+            lv_obj_set_style_text_color(elbl, lv_color_hex(COL_FOCUS_STOP_FG), 0);
+            lv_obj_align(elbl, LV_ALIGN_CENTER, 12, -4);
+            lv_obj_clear_flag(elbl, LV_OBJ_FLAG_CLICKABLE);
+
+            lv_obj_t *next_wedge = make_mask_btn(s_root, &focus_mask_run_r_dsc,
+                                                 RUN_R_MASK_X, RUN_R_MASK_Y,
+                                                 nbtn_bg, nbtn_pr,
+                                                 on_pause_resume_clicked, NULL);
+            lv_obj_t *nrow = lv_obj_create(next_wedge);
+            lv_obj_set_size(nrow, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_opa(nrow, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(nrow, 0, 0);
+            lv_obj_set_style_pad_all(nrow, 0, 0);
+            lv_obj_set_style_pad_column(nrow, 6, 0);
+            lv_obj_set_flex_flow(nrow, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(nrow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_clear_flag(nrow, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *nico = lv_label_create(nrow);
+            lv_label_set_text(nico, LV_SYMBOL_PLAY);
+            lv_obj_set_style_text_font(nico, UI_FONT_AUX, 0);
+            lv_obj_set_style_text_color(nico, lv_color_hex(nbtn_fg), 0);
+
+            lv_obj_t *nlbl = lv_label_create(nrow);
+            lv_label_set_text(nlbl, next_is_rest ? "休息" : "专注");
+            lv_obj_set_style_text_font(nlbl, UI_FONT_CN_BODY, 0);
+            lv_obj_set_style_text_color(nlbl, lv_color_hex(nbtn_fg), 0);
+            lv_obj_align(nrow, LV_ALIGN_CENTER, -10, -4);
+
+            if (s_alarm_active) {
+                trigger_done_visual_pulse();
+            }
         }
 
         app_ui_focus_tick();
@@ -1037,6 +1256,10 @@ void app_ui_focus_build(lv_obj_t *parent)
 
 void app_ui_focus_cleanup(void)
 {
+    if (s_done && s_alarm_active) {
+        /* Swiping away from the Done screen intentionally dismisses the ringing alarm */
+        focus_alarm_stop(true);
+    }
     clear_widget_refs();
     s_root = NULL;
 }
@@ -1044,6 +1267,23 @@ void app_ui_focus_cleanup(void)
 bool app_ui_focus_is_running(void)
 {
     return s_running;
+}
+
+bool app_ui_focus_is_alarming(void)
+{
+    return s_alarm_active;
+}
+
+void app_ui_focus_silence_alarm(void)
+{
+    focus_alarm_stop(true);
+}
+
+bool app_ui_focus_consume_just_finished(void)
+{
+    if (!s_just_finished) return false;
+    s_just_finished = false;
+    return true;
 }
 
 void app_ui_focus_start_minutes(int minutes)
@@ -1056,8 +1296,45 @@ void app_ui_focus_start_minutes(int minutes)
     start_phase(false);
 }
 
+void app_ui_focus_start_rest(int minutes)
+{
+    if (minutes > 0) {
+        minutes = clampi(minutes, s_wheels[1].lo, s_wheels[1].hi);
+        s_wheels[1].val = minutes;
+        s_wheels[1].pos = (float)minutes;
+        s_wheels[1].ticked_val = minutes;
+    }
+    start_phase(true);
+}
+
+void app_ui_focus_pause(void)
+{
+    if (!s_running || s_view != FVIEW_RUNNING) return;
+    int64_t left = s_deadline_us - esp_timer_get_time();
+    s_paused_left_us = left > 0 ? left : 0;
+    s_remain = (int)((s_paused_left_us + 999999LL) / 1000000LL);
+    s_running = false;
+    bsp_haptic_play_async(HAP_SELECTION);
+    if (s_root) build_view();
+}
+
+void app_ui_focus_resume(void)
+{
+    if (s_view == FVIEW_RUNNING && !s_running && !s_done && s_remain > 0) {
+        s_deadline_us = esp_timer_get_time() + s_paused_left_us;
+        s_running = true;
+        bsp_haptic_play_async(HAP_CONFIRM);
+        if (s_root) build_view();
+    } else if (s_view != FVIEW_RUNNING || s_done) {
+        s_round = 1;
+        start_phase(false);
+    }
+}
+
 void app_ui_focus_stop(void)
 {
+    focus_alarm_stop(true);
+    s_just_finished = false;
     s_running = false;
     s_done = false;
     s_resting = false;
@@ -1070,6 +1347,12 @@ void app_ui_focus_stop(void)
 
 void app_ui_focus_toggle_from_flip(void)
 {
+    if (s_alarm_active) {
+        /* First face-down flip immediately silences the alarm without auto-starting next phase */
+        focus_alarm_stop(true);
+        bsp_haptic_play_async(HAP_CONFIRM);
+        return;
+    }
     if (s_view != FVIEW_RUNNING) {
         s_round = 1;
         start_phase(false);
@@ -1104,8 +1387,8 @@ void app_ui_focus_tick(void)
             s_running = false;
             s_done = true;
             s_paused_left_us = 0;
-            bsp_haptic_play_async(HAP_SUCCESS);
-            bsp_audio_play_timer_done_async();
+            s_just_finished = true;
+            focus_alarm_start();
         }
     }
     if (!s_root || s_view != FVIEW_RUNNING) return;
@@ -1140,6 +1423,29 @@ bool app_ui_focus_get_live(int *out_remain_sec, bool *out_resting, bool *out_pau
     bool active = s_running || (s_view == FVIEW_RUNNING && !s_done && s_remain > 0);
     if (!active) return false;
     if (out_remain_sec) *out_remain_sec = s_remain;
+    if (out_resting) *out_resting = s_resting;
+    if (out_paused) *out_paused = !s_running;
+    return true;
+}
+
+bool app_ui_focus_get_progress(int *out_remain_sec, int *out_total_sec,
+                               int *out_permille, bool *out_resting, bool *out_paused)
+{
+    bool active = s_running || (s_view == FVIEW_RUNNING && !s_done && s_remain > 0);
+    if (!active) return false;
+    int64_t left_us = s_paused_left_us;
+    if (s_running) {
+        left_us = s_deadline_us - esp_timer_get_time();
+        if (left_us < 0) left_us = 0;
+    }
+    int rem = (int)((left_us + 999999LL) / 1000000LL);
+    int64_t total_us = (int64_t)s_total * 1000000LL;
+    int pm = (total_us > 0) ? (int)((left_us * 1000LL) / total_us) : 0;
+    if (pm < 0) pm = 0;
+    if (pm > 1000) pm = 1000;
+    if (out_remain_sec) *out_remain_sec = rem;
+    if (out_total_sec) *out_total_sec = s_total;
+    if (out_permille) *out_permille = pm;
     if (out_resting) *out_resting = s_resting;
     if (out_paused) *out_paused = !s_running;
     return true;

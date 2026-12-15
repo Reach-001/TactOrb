@@ -610,6 +610,28 @@ void app_ui_wallet_set_initial_card(int card_idx)
     }
 }
 
+void app_ui_wallet_select_card(int card_idx)
+{
+    if (card_idx < 0 || card_idx >= CARD_COUNT) return;
+    if (!s_root) {
+        s_pending_initial_card = card_idx;
+        return;
+    }
+    s_pending_initial_card = -1;
+    s_stage = WST_LIVE;
+    s_ce_arm_ms = 0;
+    bool changed = (s_sel != card_idx);
+    s_sel = card_idx;
+    if (s_done_badge) lv_obj_add_flag(s_done_badge, LV_OBJ_FLAG_HIDDEN);
+    if (changed) {
+        bsp_haptic_play_async(HAP_SELECTION);
+        bsp_audio_play_tick_async();
+    }
+    layout_stack(true, false);
+    activate_selected(true);
+    ESP_LOGI(TAG, "WALLET AI-selected card=%d mode=%d", s_sel, (int)s_defs[s_sel].mode);
+}
+
 void app_ui_wallet_build(lv_obj_t *parent)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());

@@ -1,6 +1,7 @@
 /* TactOrb product pages. See docs/ui/SOFT_ORB_UI.md. */
 
 #include "app_ui_pages.h"
+#include "app_ui_aura.h"
 #include "app_ui_theme.h"
 
 #include "bsp_ai.h"
@@ -304,6 +305,18 @@ static void face_save(void)
         nvs_commit(h);
         nvs_close(h);
     }
+}
+
+int app_ui_pages_get_face(void)
+{
+    face_ensure_loaded();
+    return s_face;
+}
+
+const char *app_ui_pages_get_face_name(void)
+{
+    face_ensure_loaded();
+    return FACE_NAMES[(s_face >= 0 && s_face < 3) ? s_face : 0];
 }
 
 /* Per-face live handles. Home and the edit preview each own one ctx,
@@ -780,10 +793,15 @@ static void face_tick(face_ctx_t *ctx, int idx)
     }
 }
 
-/* Live Focus countdown pill (watchOS Live Activity / M3 pill at top of HOME face) */
+/* Live Focus countdown pill (watchOS Live Activity / M3 pill at top of HOME face)
+ * + AOD outer bezel progress ring & subtle remaining-minute badge while dimmed. */
 static lv_obj_t *s_home_focus_pill = NULL;
 static lv_obj_t *s_home_focus_dot = NULL;
 static lv_obj_t *s_home_focus_lbl = NULL;
+static lv_obj_t *s_home_aod_focus_arc = NULL;
+static lv_obj_t *s_home_aod_focus_lbl = NULL;
+static int s_home_aod_focus_last_pm = -1;
+static int s_home_aod_focus_last_style = -1;
 static bool s_home_is_ambient = false;
 
 static void on_home_focus_pill_clicked(lv_event_t *e)
@@ -794,33 +812,121 @@ static void on_home_focus_pill_clicked(lv_event_t *e)
 
 static void tick_home_focus_pill(void)
 {
-    if (!s_home_focus_pill || !s_home_focus_dot || !s_home_focus_lbl) return;
-    int rem = 0;
+    int rem = 0, total = 0, pm = 0;
     bool resting = false, paused = false;
-    bool show = !s_home_is_ambient && app_ui_focus_get_live(&rem, &resting, &paused);
-    if (!show) {
-        lv_obj_add_flag(s_home_focus_pill, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-    lv_obj_clear_flag(s_home_focus_pill, LV_OBJ_FLAG_HIDDEN);
-    uint32_t col = paused ? 0x8E8E93U : (resting ? 0x30D158U : 0xFF9F0AU);
-    lv_obj_set_style_bg_color(s_home_focus_dot, lv_color_hex(col), 0);
-    lv_obj_set_style_border_color(s_home_focus_pill, lv_color_hex(col), 0);
+    bool live = app_ui_focus_get_progress(&rem, &total, &pm, &resting, &paused);
 
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%02d:%02d", rem / 60, rem % 60);
-    if (strcmp(lv_label_get_text(s_home_focus_lbl), buf) != 0) {
-        lv_label_set_text(s_home_focus_lbl, buf);
+    /* 1. Active (awake) Home screen: interactive top countdown pill */
+    if (s_home_focus_pill && s_home_focus_dot && s_home_focus_lbl) {
+        if (!s_home_is_ambient && live) {
+            lv_obj_clear_flag(s_home_focus_pill, LV_OBJ_FLAG_HIDDEN);
+            uint32_t col = paused ? 0x8E8E93U : (resting ? 0x30D158U : 0xFF9F0AU);
+            lv_obj_set_style_bg_color(s_home_focus_dot, lv_color_hex(col), 0);
+            lv_obj_set_style_border_color(s_home_focus_pill, lv_color_hex(col), 0);
+
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%02d:%02d", rem / 60, rem % 60);
+            if (strcmp(lv_label_get_text(s_home_focus_lbl), buf) != 0) {
+                lv_label_set_text(s_home_focus_lbl, buf);
+            }
+        } else {
+            lv_obj_add_flag(s_home_focus_pill, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    /* 2. Ambient (AOD) Home screen: serene outer bezel progress ring + subtle bottom minutes */
+    if (s_home_aod_focus_arc && s_home_aod_focus_lbl) {
+        if (s_home_is_ambient && live) {
+            bool dark = app_ui_is_dark();
+            int style_key = (paused ? 2 : (resting ? 1 : 0)) + (dark ? 0 : 10);
+            if (style_key != s_home_aod_focus_last_style) {
+                s_home_aod_focus_last_style = style_key;
+                uint32_t ind_col, trk_col;
+                if (paused) {
+                    ind_col = 0x8E8E93U;
+                    trk_col = dark ? 0x222226U : 0xDCDCE0U;
+                } else if (resting) {
+                    ind_col = dark ? 0xCFE4B4U : 0x5B8C3AU;
+                    trk_col = dark ? 0x182214U : 0xDCE8D3U;
+                } else {
+                    ind_col = dark ? 0xF7C488U : 0xC97A2BU;
+                    trk_col = dark ? 0x261D12U : 0xEFE2D1U;
+                }
+                lv_obj_set_style_arc_color(s_home_aod_focus_arc, lv_color_hex(trk_col), LV_PART_MAIN);
+                lv_obj_set_style_arc_color(s_home_aod_focus_arc, lv_color_hex(ind_col), LV_PART_INDICATOR);
+                lv_obj_set_style_text_color(s_home_aod_focus_lbl, lv_color_hex(ind_col), 0);
+            }
+
+            if (s_home_aod_focus_last_pm < 0 || pm == 0 || pm == 1000 ||
+                (pm - s_home_aod_focus_last_pm >= 2) || (s_home_aod_focus_last_pm - pm >= 2)) {
+                s_home_aod_focus_last_pm = pm;
+                lv_arc_set_value(s_home_aod_focus_arc, pm);
+            }
+
+            char abuf[32];
+            int mins_ceil = (rem + 59) / 60;
+            if (paused) {
+                if (rem < 60) snprintf(abuf, sizeof(abuf), "已暂停 · 不足1分");
+                else          snprintf(abuf, sizeof(abuf), "已暂停 · %d分", mins_ceil);
+            } else {
+                const char *tag = resting ? "休息" : "专注";
+                if (rem < 60) snprintf(abuf, sizeof(abuf), "%s · 不足1分", tag);
+                else          snprintf(abuf, sizeof(abuf), "%s · 剩 %d 分", tag, mins_ceil);
+            }
+            if (strcmp(lv_label_get_text(s_home_aod_focus_lbl), abuf) != 0) {
+                lv_label_set_text(s_home_aod_focus_lbl, abuf);
+            }
+            lv_obj_clear_flag(s_home_aod_focus_arc, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_home_aod_focus_lbl, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            s_home_aod_focus_last_pm = -1;
+            lv_obj_add_flag(s_home_aod_focus_arc, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_home_aod_focus_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 
 static void build_home(lv_obj_t *parent)
 {
+    s_home_is_ambient = false;
+    s_home_aod_focus_last_pm = -1;
+    s_home_aod_focus_last_style = -1;
     face_ensure_loaded();
     face_build(s_face, parent, &s_home_ctx);
     face_tick(&s_home_ctx, s_face);
 
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+
+    /* AOD outer bezel Pomodoro progress ring (concentric r=227, 6px serene luminous arc) */
+    s_home_aod_focus_arc = lv_arc_create(parent);
+    lv_obj_set_size(s_home_aod_focus_arc, 454, 454);
+    lv_obj_set_pos(s_home_aod_focus_arc, 6, 6);
+    lv_arc_set_rotation(s_home_aod_focus_arc, 270);
+    lv_arc_set_bg_angles(s_home_aod_focus_arc, 0, 360);
+    lv_arc_set_range(s_home_aod_focus_arc, 0, 1000);
+    lv_obj_set_style_arc_width(s_home_aod_focus_arc, 6, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(s_home_aod_focus_arc, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_home_aod_focus_arc, 6, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(s_home_aod_focus_arc, LV_OPA_90, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(s_home_aod_focus_arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_home_aod_focus_arc, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(s_home_aod_focus_arc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_home_aod_focus_arc, 0, 0);
+    lv_obj_set_style_shadow_width(s_home_aod_focus_arc, 0, 0);
+    lv_obj_set_style_pad_all(s_home_aod_focus_arc, 0, 0);
+    lv_obj_clear_flag(s_home_aod_focus_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_home_aod_focus_arc, LV_OBJ_FLAG_HIDDEN);
+
+    s_home_aod_focus_lbl = lv_label_create(parent);
+    lv_label_set_text(s_home_aod_focus_lbl, "");
+    lv_obj_set_size(s_home_aod_focus_lbl, 240, 28);
+    lv_obj_set_pos(s_home_aod_focus_lbl, 113, 382);
+    lv_obj_set_style_text_font(s_home_aod_focus_lbl, UI_FONT_CN_CAPTION, 0);
+    lv_obj_set_style_text_opa(s_home_aod_focus_lbl, LV_OPA_70, 0);
+    lv_obj_set_style_text_align(s_home_aod_focus_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_clear_flag(s_home_aod_focus_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_home_aod_focus_lbl, LV_OBJ_FLAG_HIDDEN);
+
     s_home_focus_pill = lv_btn_create(parent);
     lv_obj_set_size(s_home_focus_pill, 108, 32);
     lv_obj_set_pos(s_home_focus_pill, 179, 26);
@@ -890,6 +996,22 @@ static void edit_rebuild_preview(void)
         lv_label_set_text(s_edit_name_lbl, FACE_NAMES[s_preview_face]);
     }
     edit_refresh_dots();
+}
+
+void app_ui_pages_set_face(int face_idx)
+{
+    face_ensure_loaded();
+    if (face_idx < 0) face_idx = 0;
+    if (face_idx > 2) face_idx = 2;
+    s_face = face_idx;
+    s_preview_face = face_idx;
+    face_save();
+    bsp_haptic_play_async(HAP_SUCCESS);
+    bsp_audio_play_success_async();
+    app_ui_rebuild_home();
+    if (s_edit_prev_cont) {
+        edit_rebuild_preview();
+    }
 }
 
 void app_ui_pages_edit_apply(void)
@@ -1005,6 +1127,15 @@ void app_ui_pages_edit_swipe(bool next)
 
 /* ================= QUICK (Circular Native Arc Control Dial) ================= */
 
+#define VOL_PILL_CX      233
+#define VOL_PILL_CY      237
+#define VOL_PILL_W       136
+#define VOL_PILL_H       246
+#define VOL_PILL_R       42
+#define VOL_HOLD_PRE_MS  180
+#define VOL_HOLD_POP_MS  360
+
+static lv_obj_t *s_quick_parent = NULL;
 static lv_obj_t *s_quick_wifi_btn = NULL;
 static lv_obj_t *s_quick_wifi_icon = NULL;
 static lv_obj_t *s_quick_wifi_sub = NULL;
@@ -1023,9 +1154,36 @@ static int16_t s_quick_arc_sx = 0, s_quick_arc_sy = 0;
 static float s_quick_arc_prev_deg = 0.0f;
 static float s_quick_arc_val_f = 80.0f;
 
+/* Apple Control Center Haptic-Touch Volume Capsule overlay */
+static lv_obj_t *s_quick_vol_scrim = NULL;
+static lv_obj_t *s_quick_vol_pill = NULL;
+static lv_obj_t *s_quick_vol_fill = NULL;
+static lv_obj_t *s_quick_vol_icon = NULL;
+static lv_obj_t *s_quick_vol_pct_lbl = NULL;
+static lv_obj_t *s_quick_vol_cap_lbl = NULL;
+static lv_obj_t *s_quick_vol_hint_lbl = NULL;
+static bool s_quick_vol_open = false;
+static bool s_quick_vol_closing = false;
+static bool s_quick_vol_hold_pressed = false;
+static bool s_quick_vol_hold_pre = false;
+static bool s_quick_vol_hold_fired = false;
+static bool s_quick_vol_hold_moved = false;
+static uint32_t s_quick_vol_hold_t0 = 0;
+static int16_t s_quick_vol_hold_sx = 0, s_quick_vol_hold_sy = 0;
+static bool s_quick_vol_drag_armed = false;
+static bool s_quick_vol_drag_locked = false;
+static int16_t s_quick_vol_drag_sx = 0, s_quick_vol_drag_sy = 0;
+static int16_t s_quick_vol_drag_prev_y = 0;
+static float s_quick_vol_val_f = 75.0f;
+static float s_quick_vol_overscroll = 0.0f;
+static int s_quick_vol_stretch = 0;
+static int s_quick_vol_cur = 75;
+static int s_quick_vol_last_step = -1;
+
 bool app_ui_pages_quick_arc_active(void)
 {
-    return s_quick_arc_armed || s_quick_arc_locked;
+    return s_quick_arc_armed || s_quick_arc_locked ||
+           s_quick_vol_open || s_quick_vol_hold_fired;
 }
 
 /* Pure circular ceramic orb toggle (122x122) for Control Dial & Radial Launcher. */
@@ -1097,26 +1255,576 @@ static void quick_refresh_sound(void)
 {
     bsp_audio_status_t au = {0};
     bsp_audio_get_status(&au);
-    bool muted = au.volume == 0;
-    if (!s_quick_mute_btn || s_quick_last_mute == muted) return;
-    s_quick_last_mute = muted;
+    int vol = (int)au.volume;
+    if (!s_quick_mute_btn || s_quick_last_mute == vol) return;
+    s_quick_last_mute = vol;
+    bool muted = (vol == 0);
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
     lv_color_t fg = muted ? th->on_accent : th->label;
     lv_obj_set_style_bg_color(s_quick_mute_btn, muted ? th->accent : th->surface, 0);
     lv_label_set_text(s_quick_mute_icon, muted ? LV_SYMBOL_MUTE : LV_SYMBOL_VOLUME_MAX);
-    lv_label_set_text(s_quick_mute_sub, muted ? "已静音" : "声音");
+    if (muted) {
+        lv_label_set_text(s_quick_mute_sub, "已静音");
+    } else {
+        lv_label_set_text_fmt(s_quick_mute_sub, "音量 %d%%", vol);
+    }
     lv_obj_set_style_text_color(s_quick_mute_icon, fg, 0);
     lv_obj_set_style_text_color(s_quick_mute_sub, muted ? th->on_accent : th->muted, 0);
 }
 
-static void on_quick_mute_clicked(lv_event_t *e)
+static void quick_vol_overlay_close_now(void);
+static void quick_vol_overlay_close(void);
+static void quick_vol_overlay_open(void);
+
+static void quick_vol_update_visuals(int vol, int pill_h)
 {
-    (void)e;
+    vol = LV_CLAMP(0, vol, 100);
+    s_quick_vol_cur = vol;
+    if (pill_h < 1) pill_h = VOL_PILL_H;
+
+    bool dark = app_ui_is_dark();
+    const app_ui_theme_t *th = app_ui_theme_get(dark);
+
+    if (s_quick_vol_fill) {
+        if (vol <= 0) {
+            lv_obj_add_flag(s_quick_vol_fill, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            int fh = (pill_h * vol + 50) / 100;
+            if (fh < 4) fh = 4;
+            if (fh > pill_h) fh = pill_h;
+            lv_obj_clear_flag(s_quick_vol_fill, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_height(s_quick_vol_fill, (lv_coord_t)fh);
+        }
+    }
+    if (s_quick_vol_icon) {
+        const char *sym = (vol == 0) ? LV_SYMBOL_MUTE
+                        : (vol <= 50) ? LV_SYMBOL_VOLUME_MID
+                        : LV_SYMBOL_VOLUME_MAX;
+        if (strcmp(lv_label_get_text(s_quick_vol_icon), sym) != 0) {
+            lv_label_set_text(s_quick_vol_icon, sym);
+        }
+        bool covered = (vol >= 18);
+        lv_color_t ic_col = covered ? (dark ? lv_color_hex(0x111116) : th->on_accent)
+                                    : (vol == 0 ? th->muted : th->label);
+        lv_obj_set_style_text_color(s_quick_vol_icon, ic_col, 0);
+    }
+    if (s_quick_vol_pct_lbl) {
+        lv_label_set_text_fmt(s_quick_vol_pct_lbl, "%d%%", vol);
+    }
+    if (s_quick_vol_cap_lbl) {
+        const char *cap = (vol == 0) ? "已静音" : "媒体音量";
+        if (strcmp(lv_label_get_text(s_quick_vol_cap_lbl), cap) != 0) {
+            lv_label_set_text(s_quick_vol_cap_lbl, cap);
+        }
+        lv_obj_set_style_text_color(s_quick_vol_cap_lbl, vol == 0 ? th->accent : th->muted, 0);
+    }
+    if (s_quick_vol_hint_lbl) {
+        if (app_ui_aura_is_active()) lv_obj_add_flag(s_quick_vol_hint_lbl, LV_OBJ_FLAG_HIDDEN);
+        else                         lv_obj_clear_flag(s_quick_vol_hint_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void quick_vol_apply(int value, bool with_feedback)
+{
+    value = LV_CLAMP(0, value, 100);
+    if (value > 0) s_quick_vol_before_mute = (uint8_t)value;
+    bsp_audio_set_volume((uint8_t)value);
+    quick_refresh_sound();
+
+    int pill_h = s_quick_vol_pill ? lv_obj_get_height(s_quick_vol_pill) : VOL_PILL_H;
+    quick_vol_update_visuals(value, pill_h);
+
+    if (with_feedback) {
+        int step = (value == 0) ? 0 : (value == 100) ? 21 : (1 + (value - 1) / 5);
+        if (step != s_quick_vol_last_step) {
+            s_quick_vol_last_step = step;
+            if (value == 0 || value == 100) {
+                bsp_haptic_play_async(HAP_CONFIRM);
+                if (value == 100) bsp_audio_play_bound_async();
+            } else {
+                bsp_haptic_play_async(HAP_SELECTION);
+                bsp_audio_play_tick_async();
+            }
+        }
+    }
+}
+
+static void quick_vol_apply_stretch(int stretch_px)
+{
+    stretch_px = LV_CLAMP(-12, stretch_px, 12);
+    s_quick_vol_stretch = stretch_px;
+    if (!s_quick_vol_pill) return;
+    int abs_s = stretch_px < 0 ? -stretch_px : stretch_px;
+    int w = VOL_PILL_W - (abs_s / 2);
+    int h = VOL_PILL_H + abs_s;
+    int x = VOL_PILL_CX - w / 2;
+    /* Anchor opposite end while pulling past 0% or 100% (authentic iOS rubber-band) */
+    int y_off = (stretch_px > 0) ? -(abs_s * 3 / 4) : -(abs_s / 4);
+    int y = (VOL_PILL_CY - VOL_PILL_H / 2) + y_off;
+    lv_obj_set_pos(s_quick_vol_pill, (lv_coord_t)x, (lv_coord_t)y);
+    lv_obj_set_size(s_quick_vol_pill, (lv_coord_t)w, (lv_coord_t)h);
+    quick_vol_update_visuals(s_quick_vol_cur, h);
+}
+
+static void vol_anim_stretch_cb(void *var, int32_t v)
+{
+    (void)var;
+    quick_vol_apply_stretch((int)v);
+}
+
+static void quick_vol_release_stretch(void)
+{
+    s_quick_vol_overscroll = 0.0f;
+    if (!s_quick_vol_pill || s_quick_vol_stretch == 0) return;
+    lv_anim_del(s_quick_vol_pill, vol_anim_stretch_cb);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_quick_vol_pill);
+    lv_anim_set_exec_cb(&a, vol_anim_stretch_cb);
+    lv_anim_set_values(&a, s_quick_vol_stretch, 0);
+    lv_anim_set_time(&a, 180);
+    lv_anim_set_path_cb(&a, lv_anim_path_overshoot);
+    lv_anim_start(&a);
+}
+
+static void vol_anim_open_cb(void *var, int32_t v)
+{
+    (void)var;
+    if (!s_quick_vol_pill) return;
+    int w = 104 + ((VOL_PILL_W - 104) * (int)v) / 256;
+    int h = 188 + ((VOL_PILL_H - 188) * (int)v) / 256;
+    if (w < 64) w = 64;
+    if (h < 100) h = 100;
+    lv_obj_set_pos(s_quick_vol_pill, (lv_coord_t)(VOL_PILL_CX - w / 2),
+                   (lv_coord_t)(VOL_PILL_CY - h / 2));
+    lv_obj_set_size(s_quick_vol_pill, (lv_coord_t)w, (lv_coord_t)h);
+    quick_vol_update_visuals(s_quick_vol_cur, h);
+}
+
+static void vol_anim_scrim_cb(void *var, int32_t v)
+{
+    (void)var;
+    int opa = LV_CLAMP(0, (int)v, 255);
+    if (s_quick_vol_scrim) {
+        lv_obj_set_style_bg_opa(s_quick_vol_scrim, (lv_opa_t)((opa * 232) / 255), 0);
+    }
+    if (s_quick_vol_pct_lbl) {
+        lv_obj_set_style_text_opa(s_quick_vol_pct_lbl, (lv_opa_t)opa, 0);
+    }
+    if (s_quick_vol_cap_lbl) {
+        lv_obj_set_style_text_opa(s_quick_vol_cap_lbl, (lv_opa_t)opa, 0);
+    }
+    if (s_quick_vol_hint_lbl) {
+        lv_obj_set_style_text_opa(s_quick_vol_hint_lbl, (lv_opa_t)((opa * 155) / 255), 0);
+    }
+}
+
+static void vol_anim_close_ready_cb(lv_anim_t *a)
+{
+    (void)a;
+    quick_vol_overlay_close_now();
+}
+
+static void vol_anim_level_cb(void *var, int32_t v)
+{
+    (void)var;
+    if (!s_quick_vol_pill || s_quick_vol_drag_locked || s_quick_vol_hold_fired) return;
+    s_quick_vol_val_f = (float)v;
+    quick_vol_apply((int)v, false);
+}
+
+static void quick_vol_clear_ptrs(void)
+{
+    s_quick_vol_scrim = NULL;
+    s_quick_vol_pill = NULL;
+    s_quick_vol_fill = NULL;
+    s_quick_vol_icon = NULL;
+    s_quick_vol_pct_lbl = NULL;
+    s_quick_vol_cap_lbl = NULL;
+    s_quick_vol_hint_lbl = NULL;
+    s_quick_vol_open = false;
+    s_quick_vol_closing = false;
+    s_quick_vol_drag_armed = false;
+    s_quick_vol_drag_locked = false;
+    s_quick_vol_overscroll = 0.0f;
+    s_quick_vol_stretch = 0;
+}
+
+static void quick_vol_overlay_close_now(void)
+{
+    if (s_quick_vol_scrim) lv_anim_del(s_quick_vol_scrim, NULL);
+    if (s_quick_vol_pill)  lv_anim_del(s_quick_vol_pill, NULL);
+    if (s_quick_vol_fill)  lv_anim_del(s_quick_vol_fill, NULL);
+    if (s_quick_vol_scrim) {
+        lv_obj_del(s_quick_vol_scrim);
+    }
+    quick_vol_clear_ptrs();
+}
+
+static void quick_vol_overlay_close(void)
+{
+    if (!s_quick_vol_scrim || s_quick_vol_closing) return;
+    s_quick_vol_closing = true;
+    s_quick_vol_open = false;
+    s_quick_vol_drag_armed = false;
+    s_quick_vol_drag_locked = false;
+    lv_obj_clear_flag(s_quick_vol_scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_anim_del(s_quick_vol_scrim, NULL);
+    lv_anim_del(s_quick_vol_pill, NULL);
+    lv_anim_del(s_quick_vol_fill, NULL);
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_quick_vol_scrim);
+    lv_anim_set_exec_cb(&a, vol_anim_scrim_cb);
+    lv_anim_set_values(&a, 255, 0);
+    lv_anim_set_time(&a, 140);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_ready_cb(&a, vol_anim_close_ready_cb);
+    lv_anim_start(&a);
+
+    if (s_quick_vol_pill) {
+        lv_anim_t ap;
+        lv_anim_init(&ap);
+        lv_anim_set_var(&ap, s_quick_vol_pill);
+        lv_anim_set_exec_cb(&ap, vol_anim_open_cb);
+        lv_anim_set_values(&ap, 256, 0);
+        lv_anim_set_time(&ap, 130);
+        lv_anim_set_path_cb(&ap, lv_anim_path_ease_in);
+        lv_anim_start(&ap);
+    }
+}
+
+static void quick_vol_drag_step(int16_t cur_y)
+{
+    if (!s_quick_vol_pill) return;
+    int dy = (int)cur_y - (int)s_quick_vol_drag_prev_y;
+    s_quick_vol_drag_prev_y = cur_y;
+    if (dy == 0) return;
+
+    /* Interrupt open/stretch/level anims once user actively drags */
+    if (lv_anim_get(s_quick_vol_pill, vol_anim_open_cb)) {
+        lv_anim_del(s_quick_vol_pill, vol_anim_open_cb);
+        quick_vol_apply_stretch(0);
+    }
+    if (lv_anim_get(s_quick_vol_pill, vol_anim_stretch_cb)) {
+        lv_anim_del(s_quick_vol_pill, vol_anim_stretch_cb);
+    }
+    if (s_quick_vol_fill && lv_anim_get(s_quick_vol_fill, vol_anim_level_cb)) {
+        lv_anim_del(s_quick_vol_fill, vol_anim_level_cb);
+    }
+
+    /* 210px vertical travel covers full 0%..100% smoothly (up = louder, down = quieter) */
+    float dv = -(float)dy * (100.0f / 210.0f);
+    float next = s_quick_vol_val_f + dv;
+    if (next > 100.0f) {
+        s_quick_vol_overscroll += (next - 100.0f) * 0.45f;
+        if (s_quick_vol_overscroll > 24.0f) s_quick_vol_overscroll = 24.0f;
+        next = 100.0f;
+    } else if (next < 0.0f) {
+        s_quick_vol_overscroll += next * 0.45f;
+        if (s_quick_vol_overscroll < -24.0f) s_quick_vol_overscroll = -24.0f;
+        next = 0.0f;
+    } else {
+        /* Relax elastic overscroll back toward zero when dragging inward */
+        s_quick_vol_overscroll *= 0.5f;
+        if (fabsf(s_quick_vol_overscroll) < 0.5f) s_quick_vol_overscroll = 0.0f;
+    }
+
+    s_quick_vol_val_f = next;
+    int target_stretch = (int)lroundf(s_quick_vol_overscroll * 0.5f);
+    if (target_stretch != s_quick_vol_stretch) {
+        quick_vol_apply_stretch(target_stretch);
+    }
+    quick_vol_apply((int)lroundf(s_quick_vol_val_f), true);
+}
+
+static void on_quick_vol_scrim_touch(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t *indev = lv_indev_get_act();
+    if (!indev || s_quick_vol_closing) return;
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+
+    if (code == LV_EVENT_PRESSED) {
+        s_quick_vol_drag_sx = p.x;
+        s_quick_vol_drag_sy = p.y;
+        s_quick_vol_drag_prev_y = p.y;
+        s_quick_vol_drag_locked = false;
+        s_quick_vol_overscroll = 0.0f;
+        /* Generous hit zone around the 136x246 center capsule */
+        s_quick_vol_drag_armed = (p.x >= 115 && p.x <= 351 && p.y >= 90 && p.y <= 380);
+        if (s_quick_vol_drag_armed) {
+            bsp_audio_status_t au = {0};
+            bsp_audio_get_status(&au);
+            s_quick_vol_val_f = (float)au.volume;
+            s_quick_vol_last_step = (au.volume == 0) ? 0
+                                  : (au.volume == 100) ? 21
+                                  : (1 + (au.volume - 1) / 5);
+        }
+    } else if (code == LV_EVENT_PRESSING) {
+        if (!s_quick_vol_drag_armed && !s_quick_vol_drag_locked) return;
+        int mdx = p.x - s_quick_vol_drag_sx;
+        int mdy = p.y - s_quick_vol_drag_sy;
+        int amdx = mdx < 0 ? -mdx : mdx;
+        int amdy = mdy < 0 ? -mdy : mdy;
+        if (!s_quick_vol_drag_locked) {
+            if (amdy < 6 && amdx < 10) return;
+            if (amdy >= amdx || amdy >= 8) {
+                s_quick_vol_drag_locked = true;
+                s_quick_vol_drag_prev_y = p.y;
+            } else {
+                return;
+            }
+        }
+        quick_vol_drag_step(p.y);
+    } else if (code == LV_EVENT_RELEASED) {
+        if (s_quick_vol_drag_locked) {
+            s_quick_vol_drag_locked = false;
+            s_quick_vol_drag_armed = false;
+            quick_vol_release_stretch();
+            return;
+        }
+        int mdx = p.x - s_quick_vol_drag_sx;
+        int mdy = p.y - s_quick_vol_drag_sy;
+        int dist = (mdx < 0 ? -mdx : mdx) + (mdy < 0 ? -mdy : mdy);
+        bool was_armed = s_quick_vol_drag_armed;
+        s_quick_vol_drag_armed = false;
+
+        /* Tap on bottom speaker icon inside the capsule -> toggle mute smoothly */
+        if (was_armed && dist < 24 &&
+            p.x >= (VOL_PILL_CX - VOL_PILL_W / 2) && p.x <= (VOL_PILL_CX + VOL_PILL_W / 2) &&
+            p.y >= 286 && p.y <= (VOL_PILL_CY + VOL_PILL_H / 2 + 8)) {
+            bsp_haptic_play_async(HAP_TAP);
+            bsp_audio_status_t au = {0};
+            bsp_audio_get_status(&au);
+            int cur = (int)au.volume;
+            if (cur > 0) s_quick_vol_before_mute = (uint8_t)cur;
+            int target = cur > 0 ? 0 : (int)s_quick_vol_before_mute;
+            if (s_quick_vol_fill) {
+                lv_anim_del(s_quick_vol_fill, vol_anim_level_cb);
+                lv_anim_t a;
+                lv_anim_init(&a);
+                lv_anim_set_var(&a, s_quick_vol_fill);
+                lv_anim_set_exec_cb(&a, vol_anim_level_cb);
+                lv_anim_set_values(&a, cur, target);
+                lv_anim_set_time(&a, 220);
+                lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+                lv_anim_start(&a);
+            } else {
+                quick_vol_apply(target, false);
+            }
+            return;
+        }
+
+        /* Tap or swipe outside the capsule -> dismiss smoothly back to Control Center */
+        bool inside_pill = (p.x >= (VOL_PILL_CX - VOL_PILL_W / 2 - 12) &&
+                            p.x <= (VOL_PILL_CX + VOL_PILL_W / 2 + 12) &&
+                            p.y >= (VOL_PILL_CY - VOL_PILL_H / 2 - 12) &&
+                            p.y <= (VOL_PILL_CY + VOL_PILL_H / 2 + 12));
+        if (!inside_pill || !was_armed) {
+            bsp_haptic_play_async(HAP_TAP);
+            quick_vol_overlay_close();
+        }
+    } else if (code == LV_EVENT_PRESS_LOST) {
+        s_quick_vol_drag_armed = false;
+        s_quick_vol_drag_locked = false;
+        quick_vol_release_stretch();
+    }
+}
+
+static void quick_vol_overlay_open(void)
+{
+    if (!s_quick_parent) return;
+    if (s_quick_vol_open && !s_quick_vol_closing && s_quick_vol_scrim) return;
+    if (s_quick_vol_scrim) quick_vol_overlay_close_now();
+
+    bool dark = app_ui_is_dark();
+    const app_ui_theme_t *th = app_ui_theme_get(dark);
     bsp_audio_status_t au = {0};
     bsp_audio_get_status(&au);
-    if (au.volume) s_quick_vol_before_mute = au.volume;
-    bsp_audio_set_volume(au.volume ? 0 : s_quick_vol_before_mute);
-    quick_refresh_sound();
+    s_quick_vol_cur = (int)au.volume;
+    s_quick_vol_val_f = (float)au.volume;
+    s_quick_vol_last_step = (au.volume == 0) ? 0
+                          : (au.volume == 100) ? 21
+                          : (1 + (au.volume - 1) / 5);
+    s_quick_vol_overscroll = 0.0f;
+    s_quick_vol_stretch = 0;
+
+    /* 1. Full-screen frosted focus backdrop */
+    s_quick_vol_scrim = lv_obj_create(s_quick_parent);
+    lv_obj_remove_style_all(s_quick_vol_scrim);
+    lv_obj_set_size(s_quick_vol_scrim, 466, 466);
+    lv_obj_set_pos(s_quick_vol_scrim, 0, 0);
+    lv_obj_set_style_bg_color(s_quick_vol_scrim, dark ? lv_color_hex(0x000000) : th->bg, 0);
+    lv_obj_set_style_bg_opa(s_quick_vol_scrim, LV_OPA_TRANSP, 0);
+    lv_obj_add_flag(s_quick_vol_scrim, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_clear_flag(s_quick_vol_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_quick_vol_scrim, on_quick_vol_scrim_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_quick_vol_scrim, on_quick_vol_scrim_touch, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(s_quick_vol_scrim, on_quick_vol_scrim_touch, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s_quick_vol_scrim, on_quick_vol_scrim_touch, LV_EVENT_PRESS_LOST, NULL);
+
+    /* 2. Top focal percentage readout + live status caption */
+    s_quick_vol_pct_lbl = lv_label_create(s_quick_vol_scrim);
+    lv_obj_set_style_text_font(s_quick_vol_pct_lbl, UI_FONT_TIME, 0);
+    lv_obj_set_style_text_color(s_quick_vol_pct_lbl, th->label, 0);
+    lv_obj_set_style_text_opa(s_quick_vol_pct_lbl, LV_OPA_TRANSP, 0);
+    lv_label_set_text_fmt(s_quick_vol_pct_lbl, "%d%%", s_quick_vol_cur);
+    lv_obj_align(s_quick_vol_pct_lbl, LV_ALIGN_TOP_MID, 0, 26);
+    lv_obj_clear_flag(s_quick_vol_pct_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    s_quick_vol_cap_lbl = lv_label_create(s_quick_vol_scrim);
+    lv_obj_set_style_text_font(s_quick_vol_cap_lbl, UI_FONT_CN_CAPTION, 0);
+    lv_obj_set_style_text_color(s_quick_vol_cap_lbl, th->muted, 0);
+    lv_obj_set_style_text_opa(s_quick_vol_cap_lbl, LV_OPA_TRANSP, 0);
+    lv_label_set_text(s_quick_vol_cap_lbl, s_quick_vol_cur == 0 ? "已静音" : "媒体音量");
+    lv_obj_align(s_quick_vol_cap_lbl, LV_ALIGN_TOP_MID, 0, 78);
+    lv_obj_clear_flag(s_quick_vol_cap_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 3. Iconic Apple Control Center vertical liquid capsule (clip_corner hugs r=42!) */
+    s_quick_vol_pill = lv_obj_create(s_quick_vol_scrim);
+    lv_obj_remove_style_all(s_quick_vol_pill);
+    lv_obj_set_size(s_quick_vol_pill, 104, 188);
+    lv_obj_set_pos(s_quick_vol_pill, VOL_PILL_CX - 52, VOL_PILL_CY - 94);
+    lv_obj_set_style_radius(s_quick_vol_pill, VOL_PILL_R, 0);
+    lv_obj_set_style_clip_corner(s_quick_vol_pill, true, 0);
+    lv_obj_set_style_bg_color(s_quick_vol_pill, dark ? lv_color_hex(0x1E1E22) : th->surface_dim, 0);
+    lv_obj_set_style_bg_opa(s_quick_vol_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_quick_vol_pill, 1, 0);
+    lv_obj_set_style_border_color(s_quick_vol_pill, th->separator, 0);
+    lv_obj_set_style_border_opa(s_quick_vol_pill, LV_OPA_70, 0);
+    lv_obj_set_style_border_post(s_quick_vol_pill, true, 0);
+    lv_obj_clear_flag(s_quick_vol_pill, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Bottom-up luminous liquid fill bar */
+    s_quick_vol_fill = lv_obj_create(s_quick_vol_pill);
+    lv_obj_remove_style_all(s_quick_vol_fill);
+    lv_obj_set_width(s_quick_vol_fill, LV_PCT(100));
+    lv_obj_set_height(s_quick_vol_fill, 0);
+    lv_obj_align(s_quick_vol_fill, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(s_quick_vol_fill, dark ? lv_color_hex(0xFFFFFF) : th->accent, 0);
+    lv_obj_set_style_bg_opa(s_quick_vol_fill, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s_quick_vol_fill, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Adaptive bottom speaker icon (flips ink dark/light automatically across fill line) */
+    s_quick_vol_icon = lv_label_create(s_quick_vol_pill);
+    lv_obj_set_style_text_font(s_quick_vol_icon, UI_FONT_TITLE, 0);
+    lv_label_set_text(s_quick_vol_icon, LV_SYMBOL_VOLUME_MAX);
+    lv_obj_align(s_quick_vol_icon, LV_ALIGN_BOTTOM_MID, 0, -24);
+    lv_obj_clear_flag(s_quick_vol_icon, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 4. Subtle bottom dismiss hint (hidden while floating AI Aura pill occupies y=372) */
+    s_quick_vol_hint_lbl = lv_label_create(s_quick_vol_scrim);
+    lv_obj_set_style_text_font(s_quick_vol_hint_lbl, UI_FONT_CN_CAPTION, 0);
+    lv_obj_set_style_text_color(s_quick_vol_hint_lbl, th->muted, 0);
+    lv_obj_set_style_text_opa(s_quick_vol_hint_lbl, LV_OPA_TRANSP, 0);
+    lv_label_set_text(s_quick_vol_hint_lbl, "轻点空白处返回");
+    lv_obj_align(s_quick_vol_hint_lbl, LV_ALIGN_TOP_MID, 0, 376);
+    lv_obj_clear_flag(s_quick_vol_hint_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    s_quick_vol_open = true;
+    s_quick_vol_closing = false;
+    quick_vol_update_visuals(s_quick_vol_cur, 188);
+
+    /* Spring-open animation (scrim fade + capsule overshoot pop) */
+    lv_anim_t as;
+    lv_anim_init(&as);
+    lv_anim_set_var(&as, s_quick_vol_scrim);
+    lv_anim_set_exec_cb(&as, vol_anim_scrim_cb);
+    lv_anim_set_values(&as, 0, 255);
+    lv_anim_set_time(&as, 180);
+    lv_anim_set_path_cb(&as, lv_anim_path_ease_out);
+    lv_anim_start(&as);
+
+    lv_anim_t ap;
+    lv_anim_init(&ap);
+    lv_anim_set_var(&ap, s_quick_vol_pill);
+    lv_anim_set_exec_cb(&ap, vol_anim_open_cb);
+    lv_anim_set_values(&ap, 0, 256);
+    lv_anim_set_time(&ap, 220);
+    lv_anim_set_path_cb(&ap, lv_anim_path_overshoot);
+    lv_anim_start(&ap);
+}
+
+/* Volume orb interaction:
+ * - Short tap (<360ms): toggle mute / unmute with crisp HAP_TAP
+ * - Long press (>=360ms): Apple Haptic Touch pop -> open vertical liquid volume capsule,
+ *   and seamlessly support continuous hold-and-slide without lifting finger! */
+static void on_quick_mute_touch(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t *indev = lv_indev_get_act();
+    if (!indev) return;
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+
+    if (code == LV_EVENT_PRESSED) {
+        s_quick_vol_hold_pressed = true;
+        s_quick_vol_hold_pre = false;
+        s_quick_vol_hold_fired = false;
+        s_quick_vol_hold_moved = false;
+        s_quick_vol_hold_t0 = lv_tick_get();
+        s_quick_vol_hold_sx = p.x;
+        s_quick_vol_hold_sy = p.y;
+    } else if (code == LV_EVENT_PRESSING) {
+        if (!s_quick_vol_hold_pressed) return;
+        if (s_quick_vol_hold_fired) {
+            /* Seamless one-motion Apple Control Center hold-and-slide! */
+            quick_vol_drag_step(p.y);
+            return;
+        }
+        int dx = p.x - s_quick_vol_hold_sx;
+        int dy = p.y - s_quick_vol_hold_sy;
+        int adx = dx < 0 ? -dx : dx;
+        int ady = dy < 0 ? -dy : dy;
+        int dist = adx > ady ? adx : ady;
+        if (dist > 22) {
+            s_quick_vol_hold_moved = true;
+            return;
+        }
+        if (s_quick_vol_hold_moved) return;
+
+        uint32_t dt = lv_tick_get() - s_quick_vol_hold_t0;
+        if (!s_quick_vol_hold_pre && dt >= VOL_HOLD_PRE_MS) {
+            s_quick_vol_hold_pre = true;
+            bsp_haptic_play_async(HAP_SELECTION);
+        }
+        if (dt >= VOL_HOLD_POP_MS) {
+            s_quick_vol_hold_fired = true;
+            s_quick_vol_drag_prev_y = p.y;
+            bsp_haptic_play_async(HAP_CONFIRM);
+            bsp_audio_play_press_async();
+            quick_vol_overlay_open();
+        }
+    } else if (code == LV_EVENT_RELEASED) {
+        if (!s_quick_vol_hold_pressed) return;
+        s_quick_vol_hold_pressed = false;
+        if (s_quick_vol_hold_fired) {
+            s_quick_vol_hold_fired = false;
+            quick_vol_release_stretch();
+            return;
+        }
+        int dx = p.x - s_quick_vol_hold_sx;
+        int dy = p.y - s_quick_vol_hold_sy;
+        int adx = dx < 0 ? -dx : dx;
+        int ady = dy < 0 ? -dy : dy;
+        if (!s_quick_vol_hold_moved && adx <= 26 && ady <= 26) {
+            bsp_haptic_play_async(HAP_TAP);
+            bsp_audio_status_t au = {0};
+            bsp_audio_get_status(&au);
+            if (au.volume) s_quick_vol_before_mute = au.volume;
+            bsp_audio_set_volume(au.volume ? 0 : s_quick_vol_before_mute);
+            quick_refresh_sound();
+        }
+    } else if (code == LV_EVENT_PRESS_LOST) {
+        s_quick_vol_hold_pressed = false;
+        if (s_quick_vol_hold_fired) {
+            s_quick_vol_hold_fired = false;
+            quick_vol_release_stretch();
+        }
+    }
 }
 
 static void quick_apply_brightness(int value)
@@ -1207,15 +1915,114 @@ static void on_quick_arc_touch(lv_event_t *e)
     }
 }
 
+static void quick_ai_bright_anim_cb(void *var, int32_t v)
+{
+    (void)var;
+    if (!s_quick_arc || s_quick_arc_locked) return;
+    s_quick_arc_val_f = (float)v;
+    quick_apply_brightness((int)v);
+}
+
+void app_ui_pages_quick_animate_brightness(int target_pct)
+{
+    target_pct = LV_CLAMP(10, target_pct, 100);
+    if (s_quick_vol_scrim) {
+        quick_vol_overlay_close_now();
+    }
+    if (!s_quick_arc) {
+        bsp_display_set_brightness((uint8_t)target_pct);
+        app_ui_notify_brightness((uint8_t)target_pct);
+        return;
+    }
+    int cur = lv_arc_get_value(s_quick_arc);
+    lv_anim_del(s_quick_arc, quick_ai_bright_anim_cb);
+    if (cur == target_pct) {
+        quick_apply_brightness(target_pct);
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_quick_arc);
+    lv_anim_set_exec_cb(&a, quick_ai_bright_anim_cb);
+    lv_anim_set_values(&a, cur, target_pct);
+    lv_anim_set_time(&a, 280);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+void app_ui_pages_quick_animate_volume(int target_pct)
+{
+    target_pct = LV_CLAMP(0, target_pct, 100);
+    if (!s_quick_parent) {
+        if (target_pct > 0) s_quick_vol_before_mute = (uint8_t)target_pct;
+        bsp_audio_set_volume((uint8_t)target_pct);
+        return;
+    }
+    bsp_audio_status_t au = {0};
+    bsp_audio_get_status(&au);
+    int cur = (int)au.volume;
+    quick_vol_overlay_open();
+    if (!s_quick_vol_fill || cur == target_pct) {
+        s_quick_vol_val_f = (float)target_pct;
+        quick_vol_apply(target_pct, false);
+        return;
+    }
+    lv_anim_del(s_quick_vol_fill, vol_anim_level_cb);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_quick_vol_fill);
+    lv_anim_set_exec_cb(&a, vol_anim_level_cb);
+    lv_anim_set_values(&a, cur, target_pct);
+    lv_anim_set_time(&a, 300);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+void app_ui_pages_quick_sync_volume(void)
+{
+    s_quick_last_mute = -1;
+    quick_refresh_sound();
+}
+
 static void tick_quick(void)
 {
     quick_refresh_wifi();
     quick_refresh_sound();
+    if (s_quick_vol_open && !s_quick_vol_closing &&
+        !s_quick_vol_drag_locked && !s_quick_vol_hold_fired &&
+        (!s_quick_vol_fill || !lv_anim_get(s_quick_vol_fill, vol_anim_level_cb))) {
+        bsp_audio_status_t au = {0};
+        bsp_audio_get_status(&au);
+        if ((int)au.volume != s_quick_vol_cur) {
+            s_quick_vol_val_f = (float)au.volume;
+            int ph = s_quick_vol_pill ? lv_obj_get_height(s_quick_vol_pill) : VOL_PILL_H;
+            quick_vol_update_visuals((int)au.volume, ph);
+        } else if (s_quick_vol_hint_lbl) {
+            if (app_ui_aura_is_active()) lv_obj_add_flag(s_quick_vol_hint_lbl, LV_OBJ_FLAG_HIDDEN);
+            else                         lv_obj_clear_flag(s_quick_vol_hint_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_quick_arc && !s_quick_arc_locked && !lv_anim_get(s_quick_arc, quick_ai_bright_anim_cb)) {
+        int br = LV_CLAMP(10, (int)bsp_display_get_brightness(), 100);
+        if (lv_arc_get_value(s_quick_arc) != br) {
+            s_quick_arc_val_f = (float)br;
+            lv_arc_set_value(s_quick_arc, br);
+            if (s_quick_bright_lbl) {
+                lv_label_set_text_fmt(s_quick_bright_lbl, "%d%%", br);
+            }
+        }
+    }
 }
 
 static void build_quick(lv_obj_t *parent)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    s_quick_parent = parent;
+    quick_vol_clear_ptrs();
+    s_quick_vol_hold_pressed = false;
+    s_quick_vol_hold_pre = false;
+    s_quick_vol_hold_fired = false;
+    s_quick_vol_hold_moved = false;
     s_quick_arc_armed = false;
     s_quick_arc_locked = false;
 
@@ -1281,7 +2088,11 @@ static void build_quick(lv_obj_t *parent)
     s_quick_mute_btn = radial_orb_btn(parent, 244, 198, 118, th->surface, th->label,
                                       LV_SYMBOL_VOLUME_MAX, "声音", &s_quick_mute_icon, &s_quick_mute_sub);
     lv_obj_add_event_cb(s_quick_wifi_btn, on_quick_wifi_clicked, LV_EVENT_CLICKED, NULL);
-    lv_obj_add_event_cb(s_quick_mute_btn, on_quick_mute_clicked, LV_EVENT_CLICKED, NULL);
+    orb_no_tap(s_quick_mute_btn);
+    lv_obj_add_event_cb(s_quick_mute_btn, on_quick_mute_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_quick_mute_btn, on_quick_mute_touch, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(s_quick_mute_btn, on_quick_mute_touch, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s_quick_mute_btn, on_quick_mute_touch, LV_EVENT_PRESS_LOST, NULL);
     s_quick_last_wifi = s_quick_last_mute = -1;
     tick_quick();
 
@@ -2493,10 +3304,16 @@ static void refresh_haptic_preset_ui(void)
 
 static void on_hap_preset_clicked(lv_event_t *e)
 {
-    static const uint8_t s_gains[3] = { 42, 64, 88 };
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    if (idx < 0 || idx > 2) return;
-    bsp_haptic_set_gain(s_gains[idx]);
+    app_ui_pages_haptic_set_preset(idx);
+}
+
+void app_ui_pages_haptic_set_preset(int preset_idx)
+{
+    static const uint8_t s_gains[3] = { 42, 64, 88 };
+    if (preset_idx < 0) preset_idx = 0;
+    if (preset_idx > 2) preset_idx = 2;
+    bsp_haptic_set_gain(s_gains[preset_idx]);
     refresh_haptic_preset_ui();
     bsp_haptic_play_async(BSP_HAPTIC_CLICK);
     bsp_audio_play_tick_async();
@@ -2549,6 +3366,8 @@ static uint8_t *s_wood_merit_buf = NULL;
 static lv_img_dsc_t s_wood_merit_dsc = {0};
 static EXT_RAM_BSS_ATTR wood_burst_t s_wood_burst[WOOD_BURST_MAX];
 static lv_timer_t *s_wood_burst_timer = NULL;
+static lv_timer_t *s_wood_auto_timer = NULL;
+static int s_wood_auto_remain = 0;
 static uint8_t s_wood_lane_idx = 0;
 static uint32_t s_wood_last_tap_ms = 0;
 static uint16_t s_wood_combo = 0;
@@ -2770,99 +3589,158 @@ static void wood_body_rebound_cb(lv_anim_t *a)
     lv_anim_start(&ry);
 }
 
+static void woodfish_do_knock(void)
+{
+    uint32_t now_ms = lv_tick_get();
+    if (s_wood_last_tap_ms > 0 && (uint32_t)(now_ms - s_wood_last_tap_ms) < 340) {
+        if (s_wood_combo < 999) s_wood_combo++;
+    } else {
+        s_wood_combo = 1;
+    }
+    s_wood_last_tap_ms = now_ms;
+    bool rapid = (s_wood_combo >= 2);
+    uint32_t hit_ms = rapid ? 28 : 48;
+
+    ++s_wood_count;
+    if (s_toy_value) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "功德 +%u", s_wood_count);
+        lv_label_set_text(s_toy_value, buf);
+    }
+    if (s_wood_mallet) {
+        /* Continuous strike from current angle (no mid-air teleport), always rebounds to 0 */
+        lv_anim_del(s_wood_mallet, NULL);
+        int32_t cur_ang = lv_img_get_angle(s_wood_mallet);
+        if (cur_ang > 1800) cur_ang -= 3600;
+        int32_t start_ang = (cur_ang < -115) ? -75 : cur_ang;
+        lv_anim_t ma;
+        lv_anim_init(&ma);
+        lv_anim_set_var(&ma, s_wood_mallet);
+        lv_anim_set_exec_cb(&ma, anim_img_angle_cb);
+        lv_anim_set_values(&ma, start_ang, -195);
+        lv_anim_set_time(&ma, hit_ms);
+        lv_anim_set_path_cb(&ma, lv_anim_path_ease_out);
+        lv_anim_set_ready_cb(&ma, wood_mallet_rebound_cb);
+        lv_anim_start(&ma);
+    }
+    if (s_wood_body) {
+        /* Smooth recoil from current zoom/y -> always rebounds cleanly to (256, 168) */
+        lv_anim_del(s_wood_body, NULL);
+        lv_anim_t bz;
+        lv_anim_init(&bz);
+        lv_anim_set_var(&bz, s_wood_body);
+        lv_anim_set_exec_cb(&bz, anim_img_zoom_cb);
+        lv_anim_set_values(&bz, lv_img_get_zoom(s_wood_body), rapid ? 240 : 244);
+        lv_anim_set_time(&bz, hit_ms);
+        lv_anim_set_path_cb(&bz, lv_anim_path_ease_out);
+        lv_anim_set_ready_cb(&bz, wood_body_rebound_cb);
+        lv_anim_start(&bz);
+
+        lv_anim_t by;
+        lv_anim_init(&by);
+        lv_anim_set_var(&by, s_wood_body);
+        lv_anim_set_exec_cb(&by, anim_y_toy_cb);
+        lv_anim_set_values(&by, lv_obj_get_y(s_wood_body), rapid ? 175 : 174);
+        lv_anim_set_time(&by, hit_ms);
+        lv_anim_set_path_cb(&by, lv_anim_path_ease_out);
+        lv_anim_start(&by);
+    }
+    if (s_wood_ring) {
+        lv_anim_del(s_wood_ring, NULL);
+        lv_obj_clear_flag(s_wood_ring, LV_OBJ_FLAG_HIDDEN);
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, s_wood_ring);
+        lv_anim_set_exec_cb(&a, anim_ring_sz_cb);
+        lv_anim_set_values(&a, 190, 290);
+        lv_anim_set_time(&a, 340);
+        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+        lv_anim_start(&a);
+
+        lv_anim_t b;
+        lv_anim_init(&b);
+        lv_anim_set_var(&b, s_wood_ring);
+        lv_anim_set_exec_cb(&b, anim_bopa_cb);
+        lv_anim_set_values(&b, 180, 0);
+        lv_anim_set_time(&b, 340);
+        lv_anim_start(&b);
+    }
+
+    /* Multi-stream diagonal "功德+1" fountain spray (adds side spark on rapid连敲!) */
+    wood_spawn_merit_particle(false);
+    if (s_wood_combo >= 3 && (s_wood_combo & 1U) == 1U) {
+        wood_spawn_merit_particle(true);
+    }
+
+    bsp_haptic_play_async(BSP_HAPTIC_CLICK);
+    bsp_audio_play_woodfish_async();
+}
+
+static void wood_auto_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (!s_wood_body || s_wood_auto_remain <= 0) {
+        s_wood_auto_remain = 0;
+        if (s_wood_auto_timer) {
+            lv_timer_del(s_wood_auto_timer);
+            s_wood_auto_timer = NULL;
+        }
+        return;
+    }
+    woodfish_do_knock();
+    s_wood_auto_remain--;
+    if (s_wood_auto_remain <= 0 && s_wood_auto_timer) {
+        lv_timer_del(s_wood_auto_timer);
+        s_wood_auto_timer = NULL;
+    }
+}
+
+void app_ui_pages_woodfish_knock(int count)
+{
+    if (count < 1) count = 1;
+    if (count > 10) count = 10;
+    if (!s_wood_body) return;
+
+    lv_obj_t *parent = lv_obj_get_parent(s_wood_body);
+    bool sliding_in = (parent != NULL && lv_obj_get_x(parent) != 0);
+
+    int rest = count;
+    if (!sliding_in) {
+        /* Already visible on screen: fire the first knock immediately */
+        woodfish_do_knock();
+        rest = count - 1;
+    }
+    if (rest <= 0) return;
+
+    s_wood_auto_remain += rest;
+    if (s_wood_auto_remain > 12) s_wood_auto_remain = 12;
+    if (!s_wood_auto_timer) {
+        s_wood_auto_timer = lv_timer_create(wood_auto_timer_cb, 210, NULL);
+    }
+}
+
+unsigned app_ui_pages_woodfish_get_count(void)
+{
+    return s_wood_count;
+}
+
+void app_ui_pages_pet_stroke(void)
+{
+    uint32_t now = lv_tick_get();
+    if (s_toy_value) lv_label_set_text(s_toy_value, "呼噜中 · 好舒服");
+    s_pet_purr_until_ms = now + 1800;
+    s_pet_next_purr_ms = now + 200;
+    pet_set_mood(true, false);
+    bsp_haptic_play_async(BSP_HAPTIC_TICK);
+}
+
 static void toy_clicked(lv_event_t *e)
 {
     const char *kind = lv_event_get_user_data(e);
     if (strcmp(kind, "木鱼") == 0) {
-        uint32_t now_ms = lv_tick_get();
-        if (s_wood_last_tap_ms > 0 && (uint32_t)(now_ms - s_wood_last_tap_ms) < 340) {
-            if (s_wood_combo < 999) s_wood_combo++;
-        } else {
-            s_wood_combo = 1;
-        }
-        s_wood_last_tap_ms = now_ms;
-        bool rapid = (s_wood_combo >= 2);
-        uint32_t hit_ms = rapid ? 28 : 48;
-
-        if (s_toy_value) {
-            char buf[32];
-            snprintf(buf, sizeof(buf), "功德 +%u", ++s_wood_count);
-            lv_label_set_text(s_toy_value, buf);
-        }
-        if (s_wood_mallet) {
-            /* Continuous strike from current angle (no mid-air teleport), always rebounds to 0 */
-            lv_anim_del(s_wood_mallet, NULL);
-            int32_t cur_ang = lv_img_get_angle(s_wood_mallet);
-            if (cur_ang > 1800) cur_ang -= 3600;
-            int32_t start_ang = (cur_ang < -115) ? -75 : cur_ang;
-            lv_anim_t ma;
-            lv_anim_init(&ma);
-            lv_anim_set_var(&ma, s_wood_mallet);
-            lv_anim_set_exec_cb(&ma, anim_img_angle_cb);
-            lv_anim_set_values(&ma, start_ang, -195);
-            lv_anim_set_time(&ma, hit_ms);
-            lv_anim_set_path_cb(&ma, lv_anim_path_ease_out);
-            lv_anim_set_ready_cb(&ma, wood_mallet_rebound_cb);
-            lv_anim_start(&ma);
-        }
-        if (s_wood_body) {
-            /* Smooth recoil from current zoom/y -> always rebounds cleanly to (256, 168) */
-            lv_anim_del(s_wood_body, NULL);
-            lv_anim_t bz;
-            lv_anim_init(&bz);
-            lv_anim_set_var(&bz, s_wood_body);
-            lv_anim_set_exec_cb(&bz, anim_img_zoom_cb);
-            lv_anim_set_values(&bz, lv_img_get_zoom(s_wood_body), rapid ? 240 : 244);
-            lv_anim_set_time(&bz, hit_ms);
-            lv_anim_set_path_cb(&bz, lv_anim_path_ease_out);
-            lv_anim_set_ready_cb(&bz, wood_body_rebound_cb);
-            lv_anim_start(&bz);
-
-            lv_anim_t by;
-            lv_anim_init(&by);
-            lv_anim_set_var(&by, s_wood_body);
-            lv_anim_set_exec_cb(&by, anim_y_toy_cb);
-            lv_anim_set_values(&by, lv_obj_get_y(s_wood_body), rapid ? 175 : 174);
-            lv_anim_set_time(&by, hit_ms);
-            lv_anim_set_path_cb(&by, lv_anim_path_ease_out);
-            lv_anim_start(&by);
-        }
-        if (s_wood_ring) {
-            lv_anim_del(s_wood_ring, NULL);
-            lv_obj_clear_flag(s_wood_ring, LV_OBJ_FLAG_HIDDEN);
-            lv_anim_t a;
-            lv_anim_init(&a);
-            lv_anim_set_var(&a, s_wood_ring);
-            lv_anim_set_exec_cb(&a, anim_ring_sz_cb);
-            lv_anim_set_values(&a, 190, 290);
-            lv_anim_set_time(&a, 340);
-            lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-            lv_anim_start(&a);
-
-            lv_anim_t b;
-            lv_anim_init(&b);
-            lv_anim_set_var(&b, s_wood_ring);
-            lv_anim_set_exec_cb(&b, anim_bopa_cb);
-            lv_anim_set_values(&b, 180, 0);
-            lv_anim_set_time(&b, 340);
-            lv_anim_start(&b);
-        }
-
-        /* Multi-stream diagonal "功德+1" fountain spray (adds side spark on rapid连敲!) */
-        wood_spawn_merit_particle(false);
-        if (s_wood_combo >= 3 && (s_wood_combo & 1U) == 1U) {
-            wood_spawn_merit_particle(true);
-        }
-
-        bsp_haptic_play_async(BSP_HAPTIC_CLICK);
-        bsp_audio_play_woodfish_async();
+        woodfish_do_knock();
     } else {
-        uint32_t now = lv_tick_get();
-        if (s_toy_value) lv_label_set_text(s_toy_value, "呼噜中 · 好舒服");
-        s_pet_purr_until_ms = now + 1400;
-        s_pet_next_purr_ms = now + 200;
-        pet_set_mood(true, false);
-        bsp_haptic_play_async(BSP_HAPTIC_TICK);
+        app_ui_pages_pet_stroke();
     }
 }
 
@@ -3039,6 +3917,24 @@ static void on_fidget_mode_clicked(lv_event_t *e)
     bsp_haptic_play_async(HAP_CONFIRM);
     bsp_audio_play_press_async();
     fidget_dial_render();
+}
+
+void app_ui_pages_ratchet_spin(int mode, int dir)
+{
+    if (mode >= 0 && mode <= 2) {
+        s_dial_mode = (uint8_t)mode;
+        const fidget_mode_t *md = &s_fidget_modes[s_dial_mode];
+        float step = 360.0f / (float)md->teeth;
+        s_dial_last_notch = (int)floorf(s_dial_angle / step);
+        if (s_dial_mode_lbl) {
+            lv_label_set_text(s_dial_mode_lbl, md->name);
+        }
+    }
+    if (s_dial_pip) {
+        s_dial_dragging = false;
+        s_dial_vel = (dir < 0) ? -540.0f : 540.0f;
+        fidget_dial_render();
+    }
 }
 
 static bool build_fidget_dial(lv_obj_t *parent)
@@ -3899,18 +4795,70 @@ void app_ui_pages_tick(app_ui_page_t page)
     }
 }
 
+static void aod_colon_breathe_cb(void *var, int32_t v)
+{
+    (void)var;
+    face_ctx_t *ctx = &s_home_ctx;
+    if (!s_home_is_ambient || !ctx->dot1 || !ctx->dot2) return;
+    int lv = LV_CLAMP(0, (int)v, 255);
+    /* Smooth organic breathing glow: soft warm ember (24) -> luminous full core (255)
+     * plus a subtle concentric halo bloom around both colon dots on pure black OLED. */
+    lv_opa_t core_opa = (lv_opa_t)(24 + (lv * 231) / 255);
+    lv_opa_t halo_opa = (lv_opa_t)((lv * 145) / 255);
+    lv_obj_set_style_bg_opa(ctx->dot1, core_opa, 0);
+    lv_obj_set_style_bg_opa(ctx->dot2, core_opa, 0);
+    lv_obj_set_style_shadow_opa(ctx->dot1, halo_opa, 0);
+    lv_obj_set_style_shadow_opa(ctx->dot2, halo_opa, 0);
+}
+
 void app_ui_pages_set_ambient(bool ambient)
 {
     s_home_is_ambient = ambient;
     tick_home_focus_pill();
     face_ctx_t *ctx = &s_home_ctx;
-    lv_opa_t digit_opa = ambient ? LV_OPA_50 : LV_OPA_COVER;
+    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    lv_opa_t digit_opa = ambient ? LV_OPA_80 : LV_OPA_COVER;
     if (ctx->hour_lbl) lv_obj_set_style_text_opa(ctx->hour_lbl, digit_opa, 0);
     if (ctx->min_lbl)  lv_obj_set_style_text_opa(ctx->min_lbl,  digit_opa, 0);
-    if (ctx->dot1)     lv_obj_set_style_bg_opa(ctx->dot1,       digit_opa, 0);
-    if (ctx->dot2)     lv_obj_set_style_bg_opa(ctx->dot2,       digit_opa, 0);
     if (ctx->hour_hand) lv_obj_set_style_line_opa(ctx->hour_hand, digit_opa, 0);
     if (ctx->min_hand)  lv_obj_set_style_line_opa(ctx->min_hand,  digit_opa, 0);
+
+    if (ctx->dot1 && ctx->dot2) {
+        lv_anim_del(ctx->dot1, aod_colon_breathe_cb);
+        if (ambient) {
+            lv_obj_set_style_shadow_color(ctx->dot1, th->accent, 0);
+            lv_obj_set_style_shadow_color(ctx->dot2, th->accent, 0);
+            lv_obj_set_style_shadow_width(ctx->dot1, 16, 0);
+            lv_obj_set_style_shadow_width(ctx->dot2, 16, 0);
+            lv_obj_set_style_shadow_spread(ctx->dot1, 2, 0);
+            lv_obj_set_style_shadow_spread(ctx->dot2, 2, 0);
+            lv_obj_set_style_shadow_ofs_x(ctx->dot1, 0, 0);
+            lv_obj_set_style_shadow_ofs_y(ctx->dot1, 0, 0);
+            lv_obj_set_style_shadow_ofs_x(ctx->dot2, 0, 0);
+            lv_obj_set_style_shadow_ofs_y(ctx->dot2, 0, 0);
+            aod_colon_breathe_cb(ctx->dot1, 255);
+
+            lv_anim_t a;
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, ctx->dot1);
+            lv_anim_set_exec_cb(&a, aod_colon_breathe_cb);
+            lv_anim_set_values(&a, 255, 0);
+            lv_anim_set_time(&a, 1350);
+            lv_anim_set_playback_time(&a, 1350);
+            lv_anim_set_playback_delay(&a, 120);
+            lv_anim_set_repeat_delay(&a, 120);
+            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+            lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+            lv_anim_start(&a);
+        } else {
+            lv_obj_set_style_bg_opa(ctx->dot1, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_opa(ctx->dot2, LV_OPA_COVER, 0);
+            lv_obj_set_style_shadow_width(ctx->dot1, 0, 0);
+            lv_obj_set_style_shadow_width(ctx->dot2, 0, 0);
+            lv_obj_set_style_shadow_opa(ctx->dot1, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_shadow_opa(ctx->dot2, LV_OPA_TRANSP, 0);
+        }
+    }
 
     for (int i = 0; i < 60; i++) {
         if (!ctx->ticks[i]) continue;
@@ -3947,6 +4895,7 @@ void app_ui_pages_cleanup_subpage(void)
     s_edit_name_lbl = NULL;
     for (int i = 0; i < 3; i++) s_edit_dots[i] = NULL;
     s_haptic_detail = NULL;
+    s_quick_parent = NULL;
     s_quick_wifi_btn = NULL;
     s_quick_wifi_icon = NULL;
     s_quick_wifi_sub = NULL;
@@ -3954,9 +4903,18 @@ void app_ui_pages_cleanup_subpage(void)
     s_quick_mute_icon = NULL;
     s_quick_mute_sub = NULL;
     s_quick_bright_lbl = NULL;
+    if (s_quick_arc) lv_anim_del(s_quick_arc, NULL);
     s_quick_arc = NULL;
     s_quick_arc_armed = false;
     s_quick_arc_locked = false;
+    if (s_quick_vol_scrim) lv_anim_del(s_quick_vol_scrim, NULL);
+    if (s_quick_vol_pill)  lv_anim_del(s_quick_vol_pill, NULL);
+    if (s_quick_vol_fill)  lv_anim_del(s_quick_vol_fill, NULL);
+    quick_vol_clear_ptrs();
+    s_quick_vol_hold_pressed = false;
+    s_quick_vol_hold_pre = false;
+    s_quick_vol_hold_fired = false;
+    s_quick_vol_hold_moved = false;
     s_wifi_root = NULL;
     s_dock_root = NULL;
     s_dock_time_lbl = NULL;
@@ -4004,6 +4962,11 @@ void app_ui_pages_cleanup_subpage(void)
     if (s_wood_ring) lv_anim_del(s_wood_ring, NULL);
     if (s_wood_body) lv_anim_del(s_wood_body, NULL);
     if (s_wood_mallet) lv_anim_del(s_wood_mallet, NULL);
+    if (s_wood_auto_timer) {
+        lv_timer_del(s_wood_auto_timer);
+        s_wood_auto_timer = NULL;
+    }
+    s_wood_auto_remain = 0;
     if (s_wood_burst_timer) {
         lv_timer_del(s_wood_burst_timer);
         s_wood_burst_timer = NULL;

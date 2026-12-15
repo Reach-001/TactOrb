@@ -209,17 +209,18 @@ void bsp_ai_get_server_url(char *out, size_t out_sz)
 esp_err_t bsp_ai_set_server_url(const char *url)
 {
     const char *val = (url && url[0]) ? url : CONFIG_XIAOZHI_OTA_URL;
-    portENTER_CRITICAL(&s_st_lock);
-    snprintf(s_server_url, sizeof(s_server_url), "%s", val);
-    portEXIT_CRITICAL(&s_st_lock);
-    esp_xiaozhi_chat_set_ota_url(val);
-
     nvs_handle_t h;
     esp_err_t err = nvs_open(AI_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     err = nvs_set_str(h, AI_NVS_KEY_URL, val);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    if (err != ESP_OK) return err;
+    portENTER_CRITICAL(&s_st_lock);
+    snprintf(s_server_url, sizeof(s_server_url), "%s", val);
+    portEXIT_CRITICAL(&s_st_lock);
+    esp_xiaozhi_chat_set_ota_url(val);
+
     ESP_LOGI(TAG, "Saved AI server URL: %s", val);
     return err;
 }

@@ -44,7 +44,7 @@ esp_err_t bsp_wifi_time_init(void);
 /* Start SoftAP ("TactOrb-Setup" @ 192.168.4.1) + Captive Portal DNS + Web UI. */
 esp_err_t bsp_wifi_time_start_portal(void);
 
-/* Stop Captive Portal and return to STA mode (reconnecting if saved). */
+/* Asynchronously stop Captive Portal and return to STA mode (reconnecting if saved). */
 esp_err_t bsp_wifi_time_stop_portal(void);
 
 /* Trigger an immediate SNTP re-sync (when Wi-Fi is connected). */

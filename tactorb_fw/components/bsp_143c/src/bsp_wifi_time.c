@@ -69,8 +69,9 @@ static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
 static httpd_handle_t s_httpd = NULL;
 static volatile bool s_dns_run = false;
-static TaskHandle_t s_dns_task = NULL;
-static esp_timer_handle_t s_portal_stop_timer = NULL;
+static volatile TaskHandle_t s_dns_task = NULL;
+static bool s_stop_pending;
+static int64_t s_stop_at_us;
 static i2c_master_dev_handle_t s_rtc_dev = NULL;
 
 /* ================= PCF85063 Hardware RTC (optional @ 0x51) ================= */
@@ -173,21 +174,42 @@ static void ring_sync_active_locked(void)
     snprintf(s_st.ssid, sizeof(s_st.ssid), "%s", s_saved_ssid);
 }
 
-static esp_err_t nvs_save_ring(void)
+static bool s_ring_writing;
+
+static void ring_release(wifi_keyring_t *snap)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_ring_writing = false;
+    portEXIT_CRITICAL(&s_lock);
+    free(snap);
+}
+
+static wifi_keyring_t *ring_snapshot(void)
 {
     wifi_keyring_t *snap = malloc(sizeof(*snap));
-    ESP_RETURN_ON_FALSE(snap != NULL, ESP_ERR_NO_MEM, TAG, "alloc keyring snap");
+    if (snap) {
+        portENTER_CRITICAL(&s_lock);
+        if (s_ring_writing) {
+            portEXIT_CRITICAL(&s_lock);
+            free(snap);
+            return NULL;
+        }
+        s_ring_writing = true;
+        *snap = s_ring;
+        portEXIT_CRITICAL(&s_lock);
+    }
+    return snap;
+}
 
+static esp_err_t ring_store(wifi_keyring_t *snap, bool publish)
+{
+    if (!snap) return ESP_ERR_NO_MEM;
     nvs_handle_t h;
     esp_err_t err = nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
-        free(snap);
+        ring_release(snap);
         return err;
     }
-    portENTER_CRITICAL(&s_lock);
-    *snap = s_ring;
-    portEXIT_CRITICAL(&s_lock);
-
     err = nvs_set_blob(h, WIFI_NVS_KEY_RING, snap, sizeof(*snap));
     if (err == ESP_OK && snap->count > 0 && snap->active_idx < snap->count) {
         /* Mirror active network into legacy keys for backward compatibility */
@@ -199,7 +221,13 @@ static esp_err_t nvs_save_ring(void)
     }
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
-    free(snap);
+    if (err == ESP_OK && publish) {
+        portENTER_CRITICAL(&s_lock);
+        s_ring = *snap;
+        ring_sync_active_locked();
+        portEXIT_CRITICAL(&s_lock);
+    }
+    ring_release(snap);
     return err;
 }
 
@@ -234,7 +262,7 @@ static void nvs_load_creds(void)
     portEXIT_CRITICAL(&s_lock);
 
     if (migrated) {
-        nvs_save_ring();
+        ring_store(ring_snapshot(), false);
         ESP_LOGI(TAG, "Migrated legacy Wi-Fi '%s' into multi-network keyring", s_saved_ssid);
     }
 }
@@ -244,10 +272,11 @@ static esp_err_t nvs_save_creds(const char *ssid, const char *pass)
 {
     if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
 
-    portENTER_CRITICAL(&s_lock);
+    wifi_keyring_t *next = ring_snapshot();
+    if (!next) return ESP_ERR_NO_MEM;
     int found = -1;
-    for (int i = 0; i < (int)s_ring.count; i++) {
-        if (strcmp(s_ring.items[i].ssid, ssid) == 0) {
+    for (int i = 0; i < (int)next->count; i++) {
+        if (strcmp(next->items[i].ssid, ssid) == 0) {
             found = i;
             break;
         }
@@ -258,27 +287,24 @@ static esp_err_t nvs_save_creds(const char *ssid, const char *pass)
     if (pass != NULL) {
         snprintf(entry.pass, sizeof(entry.pass), "%s", pass);
     } else if (found >= 0) {
-        snprintf(entry.pass, sizeof(entry.pass), "%s", s_ring.items[found].pass);
+        snprintf(entry.pass, sizeof(entry.pass), "%s", next->items[found].pass);
     }
 
     if (found >= 0) {
         for (int i = found; i > 0; i--) {
-            s_ring.items[i] = s_ring.items[i - 1];
+            next->items[i] = next->items[i - 1];
         }
-        s_ring.items[0] = entry;
+        next->items[0] = entry;
     } else {
-        int move = (s_ring.count < BSP_WIFI_SAVED_MAX) ? (int)s_ring.count : (BSP_WIFI_SAVED_MAX - 1);
+        int move = (next->count < BSP_WIFI_SAVED_MAX) ? (int)next->count : (BSP_WIFI_SAVED_MAX - 1);
         for (int i = move; i > 0; i--) {
-            s_ring.items[i] = s_ring.items[i - 1];
+            next->items[i] = next->items[i - 1];
         }
-        s_ring.items[0] = entry;
-        if (s_ring.count < BSP_WIFI_SAVED_MAX) s_ring.count++;
+        next->items[0] = entry;
+        if (next->count < BSP_WIFI_SAVED_MAX) next->count++;
     }
-    s_ring.active_idx = 0;
-    ring_sync_active_locked();
-    portEXIT_CRITICAL(&s_lock);
-
-    return nvs_save_ring();
+    next->active_idx = 0;
+    return ring_store(next, true);
 }
 
 static bool ring_has_ssid(const char *ssid)
@@ -311,7 +337,7 @@ static void ring_promote_active_to_mru(void)
         changed = true;
     }
     portEXIT_CRITICAL(&s_lock);
-    if (changed) nvs_save_ring();
+    if (changed) ring_store(ring_snapshot(), false);
 }
 
 /* ================= SNTP Time Sync ================= */
@@ -641,7 +667,7 @@ static const char PORTAL_HTML[] =
 "function setAi(u){document.getElementById('ai_url').value=u;}"
 "async function loadAi(){try{const r=await fetch('/ai_cfg');const j=await r.json();document.getElementById('ai_url').value=j.url||'';}catch(e){}}"
 "async function saveAi(){const u=document.getElementById('ai_url').value.trim();const st=document.getElementById('st');"
-"const r=await fetch('/ai_save',{method:'POST',body:new URLSearchParams({url:u})});st.textContent=r.ok?'AI 地址已保存':'AI 地址保存失败';}"
+"try{const r=await fetch('/ai_save',{method:'POST',body:new URLSearchParams({url:u})});if(!r.ok||!(await r.json()).ok)throw Error();st.textContent='AI 地址已保存';}catch(e){st.textContent='AI 地址保存失败';}}"
 "async function loadSaved(){try{const r=await fetch('/saved');const a=await r.json();"
 "const box=document.getElementById('savedBox'),list=document.getElementById('savedList');"
 "if(!a.length){box.style.display='none';return;}box.style.display='block';list.innerHTML='';"
@@ -653,7 +679,7 @@ static const char PORTAL_HTML[] =
 "del.onclick=()=>delSaved(x.s);d.append(n,c,del);list.appendChild(d);});}catch(e){}}"
 "async function connSaved(s){const f=new URLSearchParams({ssid:s,ts:String(Math.floor(Date.now()/1000))});"
 "const r=await fetch('/connect',{method:'POST',body:f});document.body.innerHTML=await r.text();}"
-"async function delSaved(s){await fetch('/delete',{method:'POST',body:new URLSearchParams({ssid:s})});loadSaved();}"
+"async function delSaved(s){try{const r=await fetch('/delete',{method:'POST',body:new URLSearchParams({ssid:s})});if(!r.ok)throw Error();loadSaved();}catch(e){document.getElementById('st').textContent='删除失败';}}"
 "async function scan(){const st=document.getElementById('st'),sel=document.getElementById('list');"
 "st.textContent='正在扫描附近网络...';try{const r=await fetch('/scan');const a=await r.json();"
 "sel.innerHTML='<option value=\"\">请选择网络 ('+a.length+')</option>';"
@@ -670,18 +696,19 @@ static int hex_val(char c)
     return -1;
 }
 
-static void url_decode(const char *src, char *dst, size_t dst_sz)
+/* Decode exactly src_len bytes of x-www-form-urlencoded data.
+ * Invalid %xx sequences are kept literally; %00 is dropped (no NUL injection). */
+static void url_decode_n(const char *src, size_t src_len, char *dst, size_t dst_sz)
 {
     size_t j = 0;
-    for (size_t i = 0; src[i] && j + 1 < dst_sz; i++) {
+    for (size_t i = 0; i < src_len && src[i] && j + 1 < dst_sz; i++) {
         if (src[i] == '+') {
             dst[j++] = ' ';
-        } else if (src[i] == '%' && src[i + 1] && src[i + 2]) {
-            int hi = hex_val(src[i + 1]), lo = hex_val(src[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                dst[j++] = (char)((hi << 4) | lo);
-                i += 2;
-            }
+        } else if (src[i] == '%' && i + 2 < src_len &&
+                   hex_val(src[i + 1]) >= 0 && hex_val(src[i + 2]) >= 0) {
+            char c = (char)((hex_val(src[i + 1]) << 4) | hex_val(src[i + 2]));
+            i += 2;
+            if (c != '\0') dst[j++] = c;
         } else {
             dst[j++] = src[i];
         }
@@ -698,11 +725,7 @@ static bool form_get_field(const char *body, const char *key, char *out, size_t 
             const char *v = p + klen + 1;
             const char *amp = strchr(v, '&');
             size_t vlen = amp ? (size_t)(amp - v) : strlen(v);
-            char tmp[192];
-            if (vlen >= sizeof(tmp)) vlen = sizeof(tmp) - 1;
-            memcpy(tmp, v, vlen);
-            tmp[vlen] = '\0';
-            url_decode(tmp, out, out_sz);
+            url_decode_n(v, vlen, out, out_sz);
             return true;
         }
         p = strchr(p, '&');
@@ -710,6 +733,23 @@ static bool form_get_field(const char *body, const char *key, char *out, size_t 
     }
     out[0] = '\0';
     return false;
+}
+
+/* Read the whole request body (httpd_req_recv may return partial chunks). */
+static int http_recv_body(httpd_req_t *req, char *body, size_t body_sz)
+{
+    int total = req->content_len;
+    if (total < 0 || (size_t)total >= body_sz) return -1;
+    int got = 0;
+    int retries = 0;
+    while (got < total) {
+        int r = httpd_req_recv(req, body + got, total - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT && ++retries < 5) continue;
+        if (r <= 0) return -2;
+        got += r;
+    }
+    body[got] = '\0';
+    return got;
 }
 
 static esp_err_t http_root_get(httpd_req_t *req)
@@ -783,12 +823,6 @@ static esp_err_t http_scan_get(httpd_req_t *req)
     return err;
 }
 
-static void portal_stop_timer_cb(void *arg)
-{
-    (void)arg;
-    bsp_wifi_time_stop_portal();
-}
-
 static esp_err_t http_saved_get(httpd_req_t *req)
 {
     wifi_keyring_t *snap = malloc(sizeof(*snap));
@@ -827,19 +861,41 @@ static esp_err_t http_saved_get(httpd_req_t *req)
     return err;
 }
 
-static void portal_schedule_stop(void)
+static esp_err_t portal_stop_now(void);
+
+static void portal_stop_worker(void *arg)
 {
-    if (!s_portal_stop_timer) {
-        esp_timer_create_args_t ta = {
-            .callback = portal_stop_timer_cb,
-            .name = "portal_stop",
-        };
-        esp_timer_create(&ta, &s_portal_stop_timer);
+    (void)arg;
+    for (;;) {
+        portENTER_CRITICAL(&s_lock);
+        int64_t deadline = s_stop_at_us;
+        portEXIT_CRITICAL(&s_lock);
+        if (deadline <= esp_timer_get_time()) break;
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
-    if (s_portal_stop_timer) {
-        esp_timer_stop(s_portal_stop_timer);
-        esp_timer_start_once(s_portal_stop_timer, 1200000ULL);
-    }
+    esp_err_t err = portal_stop_now();
+    if (err != ESP_OK) ESP_LOGE(TAG, "Portal stop failed: %s", esp_err_to_name(err));
+    portENTER_CRITICAL(&s_lock);
+    s_stop_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t portal_request_stop(int64_t delay_us)
+{
+    int64_t deadline = esp_timer_get_time() + delay_us;
+    portENTER_CRITICAL(&s_lock);
+    bool pending = s_stop_pending;
+    if (!pending || deadline < s_stop_at_us) s_stop_at_us = deadline;
+    s_stop_pending = true;
+    portEXIT_CRITICAL(&s_lock);
+    if (pending) return ESP_OK;
+    if (xTaskCreate(portal_stop_worker, "portal_stop", 4096, NULL, 3, NULL) == pdPASS)
+        return ESP_OK;
+    portENTER_CRITICAL(&s_lock);
+    s_stop_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+    return ESP_ERR_NO_MEM;
 }
 
 static void portal_apply_ts(const char *ts_str)
@@ -860,13 +916,9 @@ static void portal_apply_ts(const char *ts_str)
 static esp_err_t http_save_post(httpd_req_t *req)
 {
     char body[384];
-    int total = req->content_len;
-    if (total <= 0 || total >= (int)sizeof(body)) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
-    }
-    int r = httpd_req_recv(req, body, total);
-    if (r <= 0) return httpd_resp_send_500(req);
-    body[r] = '\0';
+    int r = http_recv_body(req, body, sizeof(body));
+    if (r == -1) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+    if (r <= 0) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
 
     char ssid[33] = {0}, pass[65] = {0}, ts_str[24] = {0};
     form_get_field(body, "ssid", ssid, sizeof(ssid));
@@ -879,7 +931,7 @@ static esp_err_t http_save_post(httpd_req_t *req)
     }
     /* If SSID is already remembered and password left blank, reuse saved password */
     const char *save_pass = (pass[0] == '\0' && ring_has_ssid(ssid)) ? NULL : pass;
-    nvs_save_creds(ssid, save_pass);
+    if (nvs_save_creds(ssid, save_pass) != ESP_OK) return httpd_resp_send_500(req);
 
     const char *ok_html =
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
@@ -890,20 +942,15 @@ static esp_err_t http_save_post(httpd_req_t *req)
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_send(req, ok_html, HTTPD_RESP_USE_STRLEN);
 
-    portal_schedule_stop();
-    return ESP_OK;
+    return portal_request_stop(1200000);
 }
 
 static esp_err_t http_connect_post(httpd_req_t *req)
 {
     char body[256];
-    int total = req->content_len;
-    if (total <= 0 || total >= (int)sizeof(body)) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
-    }
-    int r = httpd_req_recv(req, body, total);
-    if (r <= 0) return httpd_resp_send_500(req);
-    body[r] = '\0';
+    int r = http_recv_body(req, body, sizeof(body));
+    if (r == -1) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+    if (r <= 0) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
 
     char ssid[33] = {0}, ts_str[24] = {0};
     form_get_field(body, "ssid", ssid, sizeof(ssid));
@@ -912,7 +959,7 @@ static esp_err_t http_connect_post(httpd_req_t *req)
     if (!ssid[0] || !ring_has_ssid(ssid)) {
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not saved");
     }
-    nvs_save_creds(ssid, NULL); /* keep remembered password, promote to active MRU */
+    if (nvs_save_creds(ssid, NULL) != ESP_OK) return httpd_resp_send_500(req);
 
     const char *ok_html =
         "<div style='text-align:center;padding:60px 20px;font-family:system-ui'>"
@@ -920,52 +967,59 @@ static esp_err_t http_connect_post(httpd_req_t *req)
         "<p style='color:#ada8b8'>TactOrb 正在使用已记住的密码连接，您可以关闭此页面。</p></div>";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_send(req, ok_html, HTTPD_RESP_USE_STRLEN);
-    portal_schedule_stop();
-    return ESP_OK;
+    return portal_request_stop(1200000);
 }
 
 static esp_err_t http_ai_cfg_get(httpd_req_t *req)
 {
     char url[200] = {0};
     bsp_ai_get_server_url(url, sizeof(url));
-    char json[256];
-    snprintf(json, sizeof(json), "{\"url\":\"%s\"}", url);
+    /* JSON-escape the URL (quotes, backslashes, control chars) */
+    char esc[2 * sizeof(url)];
+    size_t ep = 0;
+    for (size_t k = 0; url[k] && ep + 7 < sizeof(esc); k++) {
+        unsigned char c = (unsigned char)url[k];
+        if (c == '"' || c == '\\') {
+            esc[ep++] = '\\';
+            esc[ep++] = (char)c;
+        } else if (c < 0x20) {
+            ep += (size_t)snprintf(esc + ep, sizeof(esc) - ep, "\\u%04x", c);
+        } else {
+            esc[ep++] = (char)c;
+        }
+    }
+    esc[ep] = '\0';
+    char json[sizeof(esc) + 16];
+    snprintf(json, sizeof(json), "{\"url\":\"%s\"}", esc);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t http_ai_save_post(httpd_req_t *req)
 {
-    char body[320];
-    int total = req->content_len;
-    if (total < 0 || total >= (int)sizeof(body)) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
-    }
-    int r = (total > 0) ? httpd_req_recv(req, body, total) : 0;
+    char body[640]; /* URL-encoded "http%3A%2F%2F..." can be ~3x the raw URL */
+    int r = http_recv_body(req, body, sizeof(body));
+    if (r == -1) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
     if (r < 0) return httpd_resp_send_500(req);
-    body[r] = '\0';
 
     char url[200] = {0};
-    form_get_field(body, "url", url, sizeof(url));
+    if (!form_get_field(body, "url", url, sizeof(url))) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing URL");
     esp_err_t err = bsp_ai_set_server_url(url);
     httpd_resp_set_type(req, "application/json");
+    if (err != ESP_OK) httpd_resp_set_status(req, "500 Internal Server Error");
     return httpd_resp_send(req, err == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false}", HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t http_delete_post(httpd_req_t *req)
 {
     char body[192];
-    int total = req->content_len;
-    if (total <= 0 || total >= (int)sizeof(body)) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
-    }
-    int r = httpd_req_recv(req, body, total);
-    if (r <= 0) return httpd_resp_send_500(req);
-    body[r] = '\0';
+    int r = http_recv_body(req, body, sizeof(body));
+    if (r == -1) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+    if (r <= 0) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
 
     char ssid[33] = {0};
     form_get_field(body, "ssid", ssid, sizeof(ssid));
-    if (ssid[0]) bsp_wifi_time_forget_ssid(ssid);
+    if (bsp_wifi_time_forget_ssid(ssid) != ESP_OK) return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
@@ -1080,6 +1134,10 @@ esp_err_t bsp_wifi_time_start_portal(void)
     if (!s_inited) {
         ESP_RETURN_ON_ERROR(bsp_wifi_time_init(), TAG, "lazy init");
     }
+    portENTER_CRITICAL(&s_lock);
+    bool stopping = s_stop_pending;
+    portEXIT_CRITICAL(&s_lock);
+    if (stopping) return ESP_ERR_INVALID_STATE;
     if (s_httpd) return ESP_OK; /* already running */
 
     portENTER_CRITICAL(&s_lock);
@@ -1101,12 +1159,13 @@ esp_err_t bsp_wifi_time_start_portal(void)
     /* Start Captive Portal DNS task */
     if (!s_dns_task) {
         s_dns_run = true;
-        xTaskCreatePinnedToCore(captive_dns_task, "portal_dns", 3072, NULL, 3, &s_dns_task, 0);
+        xTaskCreatePinnedToCore(captive_dns_task, "portal_dns", 3072, NULL, 3, (TaskHandle_t *)&s_dns_task, 0);
     }
 
     /* Start HTTP server */
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
     hcfg.max_uri_handlers = 14;
+    hcfg.stack_size = 6144; /* form bodies + JSON escape buffers live on this stack */
     hcfg.lru_purge_enable = true;
     if (httpd_start(&s_httpd, &hcfg) == ESP_OK) {
         static const httpd_uri_t uri_root = { .uri = "/", .method = HTTP_GET, .handler = http_root_get };
@@ -1138,14 +1197,17 @@ esp_err_t bsp_wifi_time_start_portal(void)
 
 esp_err_t bsp_wifi_time_stop_portal(void)
 {
-    if (s_portal_stop_timer) {
-        esp_timer_stop(s_portal_stop_timer);
-    }
+    return portal_request_stop(0);
+}
+
+static esp_err_t portal_stop_now(void)
+{
     if (s_httpd) {
-        httpd_stop(s_httpd);
+        ESP_RETURN_ON_ERROR(httpd_stop(s_httpd), TAG, "stop HTTP server");
         s_httpd = NULL;
     }
     s_dns_run = false;
+    for (int i = 0; i < 10 && s_dns_task; ++i) vTaskDelay(pdMS_TO_TICKS(50));
 
     if (s_inited) {
         esp_wifi_set_mode(WIFI_MODE_STA);
@@ -1193,17 +1255,14 @@ bool bsp_wifi_time_get_saved_ssid(size_t idx, char *out_ssid, size_t out_sz)
 
 esp_err_t bsp_wifi_time_connect_saved(size_t idx)
 {
-    bool valid = false;
-    portENTER_CRITICAL(&s_lock);
-    if (idx < s_ring.count) {
-        s_ring.active_idx = (uint8_t)idx;
-        ring_sync_active_locked();
-        valid = true;
+    wifi_keyring_t *next = ring_snapshot();
+    if (!next) return ESP_ERR_NO_MEM;
+    if (idx >= next->count) {
+        ring_release(next);
+        return ESP_ERR_INVALID_ARG;
     }
-    portEXIT_CRITICAL(&s_lock);
-    if (!valid) return ESP_ERR_INVALID_ARG;
-
-    nvs_save_ring();
+    next->active_idx = (uint8_t)idx;
+    ESP_RETURN_ON_ERROR(ring_store(next, true), TAG, "save selected network");
     s_roam_tried = false;
     if (s_httpd) {
         return bsp_wifi_time_stop_portal();
@@ -1222,26 +1281,28 @@ esp_err_t bsp_wifi_time_forget_ssid(const char *ssid)
     bool was_active = false;
     uint8_t remain = 0;
 
-    portENTER_CRITICAL(&s_lock);
-    for (int i = 0; i < (int)s_ring.count; i++) {
-        if (strcmp(s_ring.items[i].ssid, ssid) == 0) {
-            was_active = (i == (int)s_ring.active_idx);
-            for (int j = i; j + 1 < (int)s_ring.count; j++) {
-                s_ring.items[j] = s_ring.items[j + 1];
+    wifi_keyring_t *next = ring_snapshot();
+    if (!next) return ESP_ERR_NO_MEM;
+    for (int i = 0; i < (int)next->count; i++) {
+        if (strcmp(next->items[i].ssid, ssid) == 0) {
+            was_active = (i == (int)next->active_idx);
+            for (int j = i; j + 1 < (int)next->count; j++) {
+                next->items[j] = next->items[j + 1];
             }
-            s_ring.count--;
-            if (s_ring.active_idx >= s_ring.count) s_ring.active_idx = 0;
-            else if (i < (int)s_ring.active_idx) s_ring.active_idx--;
-            ring_sync_active_locked();
-            remain = s_ring.count;
+            next->count--;
+            if (next->active_idx >= next->count) next->active_idx = 0;
+            else if (i < (int)next->active_idx) next->active_idx--;
+            memset(&next->items[next->count], 0, sizeof(next->items[0]));
+            remain = next->count;
             removed = true;
             break;
         }
     }
-    portEXIT_CRITICAL(&s_lock);
-    if (!removed) return ESP_ERR_NOT_FOUND;
-
-    nvs_save_ring();
+    if (!removed) {
+        ring_release(next);
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_RETURN_ON_ERROR(ring_store(next, true), TAG, "forget network");
     if (was_active && !s_httpd && s_inited) {
         esp_wifi_disconnect();
         if (remain > 0) {

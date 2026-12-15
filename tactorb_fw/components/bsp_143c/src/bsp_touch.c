@@ -19,6 +19,9 @@ static portMUX_TYPE s_tp_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static bool s_ready = false;
 static bsp_touch_state_t s_state = {0};
+static bool s_pending_press = false;
+static uint16_t s_pending_x = 0;
+static uint16_t s_pending_y = 0;
 
 static void IRAM_ATTR touch_int_isr(void *arg)
 {
@@ -45,13 +48,17 @@ static bool cst820_read_raw(bool *pressed, uint16_t *x, uint16_t *y)
     if (fingers >= 1 && event != 0x01) {
         uint16_t rx = (uint16_t)(((buf[1] & 0x0F) << 8) | buf[2]);
         uint16_t ry = (uint16_t)(((buf[3] & 0x0F) << 8) | buf[4]);
-        if (rx < BSP_LCD_H_RES && ry < BSP_LCD_V_RES) {
+        if (rx <= BSP_LCD_H_RES + 8 && ry <= BSP_LCD_V_RES + 8) {
+            if (rx >= BSP_LCD_H_RES) rx = BSP_LCD_H_RES - 1;
+            if (ry >= BSP_LCD_V_RES) ry = BSP_LCD_V_RES - 1;
             /* 180-deg flip matching Waveshare 1.43C CO5300 MADCTL 0xC0 */
             *x = (uint16_t)(BSP_LCD_H_RES - 1 - rx);
             *y = (uint16_t)(BSP_LCD_V_RES - 1 - ry);
             *pressed = true;
             return true;
         }
+        /* Reject bogus glitch coordinates (e.g. 0x0FFF) instead of injecting fake release */
+        return false;
     }
 
     *pressed = false;
@@ -64,18 +71,28 @@ static void touch_worker_task(void *arg)
     uint32_t sample_cnt = 0;
     int64_t rate_window_us = esp_timer_get_time();
     bool was_pressed = false;
+    uint8_t err_streak = 0;
 
     while (1) {
-        /* Wake immediately on CST820 INT falling edge; short fallback timeout while held
-         * ensures release is never missed and zero I2C blocking occurs in LVGL! */
-        TickType_t wait_ticks = was_pressed ? pdMS_TO_TICKS(15) : pdMS_TO_TICKS(50);
+        /* Pure interrupt wake while idle (avoids 20Hz I2C NACK spam on shared bus);
+         * 15ms fallback poll while held ensures release is never missed. */
+        TickType_t wait_ticks = was_pressed ? pdMS_TO_TICKS(15) : portMAX_DELAY;
         ulTaskNotifyTake(pdTRUE, wait_ticks);
 
         bool pressed = false;
         uint16_t x = 0, y = 0;
         if (!cst820_read_raw(&pressed, &x, &y)) {
+            if (was_pressed && ++err_streak >= 3) {
+                /* CST820 likely entered sleep right after lift-off: force release to avoid stuck-pressed */
+                err_streak = 0;
+                was_pressed = false;
+                portENTER_CRITICAL(&s_tp_lock);
+                s_state.pressed = false;
+                portEXIT_CRITICAL(&s_tp_lock);
+            }
             continue;
         }
+        err_streak = 0;
 
         int64_t now = esp_timer_get_time();
         if (pressed) {
@@ -90,6 +107,12 @@ static void touch_worker_task(void *arg)
         }
 
         portENTER_CRITICAL(&s_tp_lock);
+        if (pressed && !was_pressed) {
+            /* Latch rising press edge so brief taps between LVGL ticks are never lost */
+            s_pending_press = true;
+            s_pending_x = x;
+            s_pending_y = y;
+        }
         s_state.pressed = pressed;
         if (pressed) {
             s_state.x = x;
@@ -108,9 +131,18 @@ static void lvgl_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
     (void)drv;
     /* Pure lock-free / spinlock atomic read (~1 us), NEVER touches I2C! */
     portENTER_CRITICAL(&s_tp_lock);
-    bool pressed = s_state.pressed;
-    uint16_t x = s_state.x;
-    uint16_t y = s_state.y;
+    bool pressed;
+    uint16_t x, y;
+    if (s_pending_press) {
+        pressed = true;
+        x = s_pending_x;
+        y = s_pending_y;
+        s_pending_press = false;
+    } else {
+        pressed = s_state.pressed;
+        x = s_state.x;
+        y = s_state.y;
+    }
     portEXIT_CRITICAL(&s_tp_lock);
 
     data->point.x = (lv_coord_t)x;

@@ -28,8 +28,11 @@ static const char *TAG = "bsp_display";
 #define LVGL_TASK_CORE              1
 
 static spi_device_handle_t s_spi_dev = NULL;
-static spi_transaction_ext_t s_color_trans;
+static spi_transaction_ext_t s_color_trans[2];
+static uint8_t s_color_trans_idx = 0;
 static bool s_color_inflight = false;
+static SemaphoreHandle_t s_te_sem = NULL;
+static volatile bool s_te_seen = false;
 
 static lv_disp_draw_buf_t s_draw_buf;
 static lv_disp_drv_t s_disp_drv;
@@ -52,33 +55,51 @@ static int64_t s_fps_window_start_us = 0;
 static int64_t s_frame_start_us = 0;
 static bool s_in_frame = false;
 
+static void IRAM_ATTR lcd_te_isr(void *arg)
+{
+    (void)arg;
+    s_te_seen = true;
+    BaseType_t woken = pdFALSE;
+    if (s_te_sem) {
+        xSemaphoreGiveFromISR(s_te_sem, &woken);
+        if (woken) {
+            portYIELD_FROM_ISR();
+        }
+    }
+}
+
 static void IRAM_ATTR spi_post_trans_cb(spi_transaction_t *t)
 {
     if (t->user != NULL) {
         s_isr_cnt++;
         /* Do NOT call lv_disp_flush_ready() here: it lives in Flash and this ISR
          * runs from IRAM, so it would crash while the Flash cache is disabled
-         * (NVS writes / OTA). Clear the flags directly (draw_buf is in DRAM). */
+         * (NVS writes / OTA). Clear flushing_last BEFORE flushing with a barrier
+         * so Core 1 cannot start the next band and get its flushing_last clobbered. */
         lv_disp_drv_t *drv = (lv_disp_drv_t *)t->user;
-        drv->draw_buf->flushing = 0;
         drv->draw_buf->flushing_last = 0;
+        __sync_synchronize();
+        drv->draw_buf->flushing = 0;
     }
 }
 
-static void co5300_wait_color_done(void)
+static esp_err_t co5300_wait_color_done(void)
 {
-    if (!s_color_inflight) return;
+    if (!s_color_inflight) return ESP_OK;
     spi_transaction_t *rtrans = NULL;
     esp_err_t err = spi_device_get_trans_result(s_spi_dev, &rtrans, pdMS_TO_TICKS(200));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SPI DMA wait timeout (%s)", esp_err_to_name(err));
+        return err;
     }
     s_color_inflight = false;
+    return ESP_OK;
 }
 
 static esp_err_t co5300_write_cmd(uint8_t reg, const uint8_t *data, size_t len)
 {
-    co5300_wait_color_done();
+    esp_err_t werr = co5300_wait_color_done();
+    if (werr != ESP_OK) return werr;
 
     spi_transaction_ext_t t = {0};
     t.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
@@ -143,28 +164,38 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
     }
 
     /* Reap previous DMA transfer (already done via ISR) and set window atomically */
-    co5300_write_cmd(0x2A, col_data, 4);
+    esp_err_t cmd_err = co5300_write_cmd(0x2A, col_data, 4);
     s_lvgl_stage = 21;
-    co5300_write_cmd(0x2B, row_data, 4);
+    if (cmd_err == ESP_OK) {
+        cmd_err = co5300_write_cmd(0x2B, row_data, 4);
+    }
     s_lvgl_stage = 22;
 
     size_t pixel_count = (size_t)(area->x2 - area->x1 + 1) * (size_t)(area->y2 - area->y1 + 1);
-    memset(&s_color_trans, 0, sizeof(s_color_trans));
-    s_color_trans.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_MODE_QIO;
-    s_color_trans.command_bits = 8;
-    s_color_trans.address_bits = 24;
-    s_color_trans.base.cmd = CO5300_OPCODE_WRITE_COLOR;
-    s_color_trans.base.addr = ((uint32_t)0x2C) << 8;
-    s_color_trans.base.length = pixel_count * sizeof(lv_color_t) * 8;
-    s_color_trans.base.tx_buffer = color_map;
-    s_color_trans.base.user = drv;
-
     /* Sample before queueing: the DMA ISR may clear flushing_last immediately */
     bool is_last = lv_disp_flush_is_last(drv);
-    esp_err_t err = spi_device_queue_trans(s_spi_dev, &s_color_trans.base, pdMS_TO_TICKS(200));
+    if (cmd_err != ESP_OK) {
+        ESP_LOGE(TAG, "QSPI window cmd failed (%s), skipping flush", esp_err_to_name(cmd_err));
+        lv_disp_flush_ready(drv);
+        return;
+    }
+
+    spi_transaction_ext_t *ct = &s_color_trans[s_color_trans_idx];
+    memset(ct, 0, sizeof(*ct));
+    ct->base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_MODE_QIO;
+    ct->command_bits = 8;
+    ct->address_bits = 24;
+    ct->base.cmd = CO5300_OPCODE_WRITE_COLOR;
+    ct->base.addr = ((uint32_t)0x2C) << 8;
+    ct->base.length = pixel_count * sizeof(lv_color_t) * 8;
+    ct->base.tx_buffer = color_map;
+    ct->base.user = drv;
+
+    esp_err_t err = spi_device_queue_trans(s_spi_dev, &ct->base, pdMS_TO_TICKS(200));
     s_lvgl_stage = 23;
     if (err == ESP_OK) {
         s_color_inflight = true;
+        s_color_trans_idx ^= 1;
     } else {
         ESP_LOGE(TAG, "QSPI queue_trans failed (%s), pixels=%u", esp_err_to_name(err), (unsigned)pixel_count);
         lv_disp_flush_ready(drv);
@@ -255,6 +286,24 @@ static esp_err_t co5300_hw_init(void)
     vTaskDelay(pdMS_TO_TICKS(120));
     ESP_RETURN_ON_ERROR(co5300_write_cmd(0x29, NULL, 0), TAG, "cmd 0x29 DISPON");
 
+    /* Optional TE (Tearing Effect) pin rising-edge sync for tear-free full-frame streaming */
+    s_te_sem = xSemaphoreCreateBinary();
+    if (s_te_sem) {
+        gpio_config_t te_cfg = {
+            .pin_bit_mask = 1ULL << BSP_LCD_TE_PIN,
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_ENABLE,
+            .intr_type = GPIO_INTR_POSEDGE,
+        };
+        if (gpio_config(&te_cfg) == ESP_OK) {
+            esp_err_t isr_err = gpio_isr_handler_add(BSP_LCD_TE_PIN, lcd_te_isr, NULL);
+            if (isr_err != ESP_OK) {
+                ESP_LOGW(TAG, "TE ISR add failed (%s); streaming without TE sync", esp_err_to_name(isr_err));
+            }
+        }
+    }
+
     ESP_LOGI(TAG, "CO5300 AMOLED initialized (466x466, native QSPI @ %d MHz, dual %d-line internal DMA)",
              BSP_LCD_SPI_CLK_HZ / 1000000, DISP_BUF_LINES);
     return ESP_OK;
@@ -342,16 +391,32 @@ esp_err_t bsp_display_init(void)
 esp_err_t bsp_display_set_brightness(uint8_t percent)
 {
     if (percent > 100) percent = 100;
-    s_brightness = percent;
     if (!s_spi_dev) return ESP_ERR_INVALID_STATE;
 
     uint8_t val = (uint8_t)((uint32_t)percent * 255 / 100);
     if (bsp_display_lock(100)) {
         esp_err_t err = co5300_write_cmd(0x51, &val, 1);
+        if (err == ESP_OK) {
+            s_brightness = percent;
+        }
         bsp_display_unlock();
         return err;
     }
     return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t bsp_display_sleep(void)
+{
+    if (!s_spi_dev) return ESP_ERR_INVALID_STATE;
+    if (!bsp_display_lock(300)) return ESP_ERR_TIMEOUT;
+    uint8_t zero = 0x00;
+    (void)co5300_write_cmd(0x51, &zero, 1);
+    (void)co5300_write_cmd(0x28, NULL, 0); /* DISPOFF */
+    esp_err_t err = co5300_write_cmd(0x10, NULL, 0); /* SLPIN */
+    s_brightness = 0;
+    bsp_display_unlock();
+    vTaskDelay(pdMS_TO_TICKS(120));
+    return err;
 }
 
 uint8_t bsp_display_get_brightness(void)
@@ -418,24 +483,32 @@ static void stream_push_chunk(int y1, int y2, int x1, int x2,
     uint8_t row_data[4] = { (uint8_t)(cy1 >> 8), (uint8_t)(cy1 & 0xFF),
                             (uint8_t)(cy2 >> 8), (uint8_t)(cy2 & 0xFF) };
 
-    co5300_write_cmd(0x2A, col_data, 4);
-    co5300_write_cmd(0x2B, row_data, 4);
+    if (co5300_write_cmd(0x2A, col_data, 4) != ESP_OK ||
+        co5300_write_cmd(0x2B, row_data, 4) != ESP_OK) {
+        ESP_LOGE(TAG, "stream window cmd failed");
+        return;
+    }
 
     size_t pixel_count = (size_t)(x2 - x1 + 1) * (size_t)(y2 - y1 + 1);
-    memset(&s_color_trans, 0, sizeof(s_color_trans));
-    s_color_trans.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_MODE_QIO;
-    s_color_trans.command_bits = 8;
-    s_color_trans.address_bits = 24;
-    s_color_trans.base.cmd = CO5300_OPCODE_WRITE_COLOR;
-    s_color_trans.base.addr = ((uint32_t)0x2C) << 8;
-    s_color_trans.base.length = pixel_count * sizeof(lv_color_t) * 8;
-    s_color_trans.base.tx_buffer = buf;
-    s_color_trans.base.user = NULL; /* Direct stream: do not notify LVGL flush_ready */
+    spi_transaction_ext_t *ct = &s_color_trans[s_color_trans_idx];
+    memset(ct, 0, sizeof(*ct));
+    ct->base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_MODE_QIO;
+    ct->command_bits = 8;
+    ct->address_bits = 24;
+    ct->base.cmd = CO5300_OPCODE_WRITE_COLOR;
+    ct->base.addr = ((uint32_t)0x2C) << 8;
+    ct->base.length = pixel_count * sizeof(lv_color_t) * 8;
+    ct->base.tx_buffer = buf;
+    ct->base.user = NULL; /* Direct stream: do not notify LVGL flush_ready */
 
-    if (spi_device_queue_trans(s_spi_dev, &s_color_trans.base, pdMS_TO_TICKS(200)) == ESP_OK) {
+    esp_err_t qerr = spi_device_queue_trans(s_spi_dev, &ct->base, pdMS_TO_TICKS(200));
+    if (qerr == ESP_OK) {
         s_color_inflight = true;
+        s_color_trans_idx ^= 1;
+        *b_idx ^= 1;
+    } else {
+        ESP_LOGE(TAG, "stream queue_trans failed (%s)", esp_err_to_name(qerr));
     }
-    *b_idx ^= 1;
 }
 
 void bsp_display_stream_frame(bsp_display_band_fill_cb_t fill_cb, bool full_circle, int margin_px)
@@ -447,7 +520,13 @@ void bsp_display_stream_frame(bsp_display_band_fill_cb_t fill_cb, bool full_circ
     int b_idx = 0;
 
     /* Ensure any in-flight LVGL DMA completes cleanly before sharing the ping-pong buffers */
-    co5300_wait_color_done();
+    if (co5300_wait_color_done() != ESP_OK) return;
+
+    /* Synchronize full-circle sweep to CO5300 TE vertical blanking if TE is active */
+    if (full_circle && s_te_sem && s_te_seen) {
+        xSemaphoreTake(s_te_sem, 0); /* flush stale pulse */
+        xSemaphoreTake(s_te_sem, pdMS_TO_TICKS(18));
+    }
 
     const int r_pad = 234;
     const int r2_pad = r_pad * r_pad;

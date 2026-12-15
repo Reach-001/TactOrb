@@ -197,7 +197,17 @@ static void parse_rf_activated_ntf(const uint8_t *p, size_t len)
              snap.uid[0], snap.uid[1], snap.uid[2], snap.uid[3], snap.sak);
 
     portENTER_CRITICAL(&s_nfc_lock);
-    s_st = snap;
+    s_st.card_present = snap.card_present;
+    s_st.detect_count = snap.detect_count;
+    s_st.uid_len = snap.uid_len;
+    memcpy(s_st.uid, snap.uid, sizeof(s_st.uid));
+    s_st.atqa[0] = snap.atqa[0];
+    s_st.atqa[1] = snap.atqa[1];
+    s_st.sak = snap.sak;
+    memcpy(s_st.tech_name, snap.tech_name, sizeof(s_st.tech_name));
+    memcpy(s_st.card_type, snap.card_type, sizeof(s_st.card_type));
+    s_st.state = snap.state;
+    memcpy(s_st.status_msg, snap.status_msg, sizeof(s_st.status_msg));
     portEXIT_CRITICAL(&s_nfc_lock);
 
     /* Pleasant audio feedback on card tap */
@@ -522,8 +532,12 @@ static void ce_build_ndef(void)
      * dl/chat?ID is the best-documented format for addressing a specific
      * user, though reports say WeChat ignores the ID since 6.3.25. */
     static const char uri[] = "weixin://dl/chat?G3428219";
-    uint8_t payload_len = (uint8_t)(1 + (sizeof(uri) - 1)); /* 0x00 + URI */
-    uint8_t rec_len = (uint8_t)(4 + payload_len);           /* hdr+type+len+payload */
+    size_t uri_len = sizeof(uri) - 1;
+    if (7 + uri_len > sizeof(s_ce_ndef_file)) {
+        uri_len = sizeof(s_ce_ndef_file) - 7;
+    }
+    uint8_t payload_len = (uint8_t)(1 + uri_len); /* 0x00 + URI */
+    uint8_t rec_len = (uint8_t)(4 + payload_len); /* hdr+type+len+payload */
     s_ce_ndef_file[0] = 0x00;
     s_ce_ndef_file[1] = rec_len;
     s_ce_ndef_file[2] = 0xD1; /* MB=1 ME=1 SR=1 TNF=1 (well-known) */
@@ -531,7 +545,7 @@ static void ce_build_ndef(void)
     s_ce_ndef_file[4] = payload_len;
     s_ce_ndef_file[5] = 0x55; /* Type 'U' (URI) */
     s_ce_ndef_file[6] = 0x00; /* URI identifier: none, full URI follows */
-    memcpy(&s_ce_ndef_file[7], uri, sizeof(uri) - 1);
+    memcpy(&s_ce_ndef_file[7], uri, uri_len);
     s_ce_ndef_file_len = (uint16_t)(2 + rec_len);
     s_ce_ndef_ready = true;
     ESP_LOGI(TAG, "NFC CE: NDEF ready (%u bytes) %s",
@@ -972,7 +986,7 @@ static void apply_passive_mode(bsp_nfc_mode_t mode)
 static void nfc_worker_task(void *arg)
 {
     (void)arg;
-    uint8_t ntf[128];
+    uint8_t ntf[260];
     bool discovery_running = false;
     bool ce_running = false;
     int64_t reactivate_at_us = 0;

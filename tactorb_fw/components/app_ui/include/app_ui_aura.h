@@ -15,8 +15,8 @@
  * - Clock-face angle convention (matches app_ui_pages.c watch ticks):
  *     0 deg = 12:00 (top), 90 deg = 3:00 (right), 180 deg = 6:00 (bottom),
  *     200 deg = 6:40 (physical BOOT button), 270 deg = 9:00 (left).
- *   NOTE: bsp_display.c already configures CO5300 MADCTL=0xC0 (180-deg flip),
- *   so AURA_COORD_COMP_DEG defaults to 0.0f to avoid double +180-deg compensation.
+ *   NOTE: AURA_COORD_COMP_DEG defaults to 180.0f to match the verified
+ *   hardware orientation on TactOrb 1.43C.
  */
 
 #include <stdbool.h>

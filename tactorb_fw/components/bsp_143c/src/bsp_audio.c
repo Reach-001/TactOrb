@@ -133,8 +133,12 @@ static void play_note(float freq, int total_samples)
 
 esp_err_t bsp_audio_play_boot_chime(void)
 {
-    if (!s_spk_ready || !s_spk_dev) return ESP_ERR_INVALID_STATE;
-    if (s_state != BSP_AUDIO_STATE_IDLE) return ESP_ERR_INVALID_STATE;
+    if (!s_spk_ready || !s_spk_dev || s_ai_session) return ESP_ERR_INVALID_STATE;
+    if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(500)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    if (s_state != BSP_AUDIO_STATE_IDLE || s_ai_session) {
+        if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+        return ESP_ERR_INVALID_STATE;
+    }
 
     /* Pre-render entire 680ms polyphonic warm-glass chord into PSRAM using
      * zero-trig recursive oscillators (~8ms CPU time instead of ~1.2s of sinf/expf!),
@@ -237,7 +241,8 @@ esp_err_t bsp_audio_play_boot_chime(void)
         if (ret != ESP_CODEC_DEV_OK) {
             ESP_LOGE(TAG, "Boot chime write failed at frame %d: %d", done, ret);
             heap_caps_free(pcm);
-            s_state = BSP_AUDIO_STATE_IDLE;
+            if (!s_ai_session) s_state = BSP_AUDIO_STATE_IDLE;
+            if (s_tx_mux) xSemaphoreGive(s_tx_mux);
             return ESP_FAIL;
         }
         done += todo;
@@ -246,7 +251,8 @@ esp_err_t bsp_audio_play_boot_chime(void)
     memset(s_chime_buf, 0, sizeof(s_chime_buf));
     esp_codec_dev_write(s_spk_dev, s_chime_buf, sizeof(s_chime_buf));
     heap_caps_free(pcm);
-    s_state = BSP_AUDIO_STATE_IDLE;
+    if (!s_ai_session) s_state = BSP_AUDIO_STATE_IDLE;
+    if (s_tx_mux) xSemaphoreGive(s_tx_mux);
     return ESP_OK;
 }
 
@@ -623,17 +629,22 @@ static void play_timer_done_chime(void)
 
 esp_err_t bsp_audio_play_tone(uint16_t freq_hz, uint16_t dur_ms)
 {
-    if (!s_spk_ready || !s_spk_dev) return ESP_ERR_INVALID_STATE;
+    if (!s_spk_ready || !s_spk_dev || s_ai_session) return ESP_ERR_INVALID_STATE;
     if (freq_hz < 100) freq_hz = 100;
     if (freq_hz > 4000) freq_hz = 4000;
     if (dur_ms < 40) dur_ms = 40;
     if (dur_ms > 1000) dur_ms = 1000;
-    if (s_state != BSP_AUDIO_STATE_IDLE) return ESP_ERR_INVALID_STATE;
+    if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(300)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    if (s_state != BSP_AUDIO_STATE_IDLE || s_ai_session) {
+        if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+        return ESP_ERR_INVALID_STATE;
+    }
 
     s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
     int total_samples = (AUDIO_SAMPLE_RATE * (int)dur_ms) / 1000;
     play_note((float)freq_hz, total_samples);
-    s_state = BSP_AUDIO_STATE_IDLE;
+    if (!s_ai_session) s_state = BSP_AUDIO_STATE_IDLE;
+    if (s_tx_mux) xSemaphoreGive(s_tx_mux);
     return ESP_OK;
 }
 
@@ -666,10 +677,15 @@ static void record_and_replay(uint32_t duration_ms)
     s_state = BSP_AUDIO_STATE_RECORDING;
     const size_t chunk = 1024;
     size_t pos = 0;
-    while (pos < total_bytes) {
+    while (pos < total_bytes && !s_ai_session) {
         size_t todo = total_bytes - pos;
         if (todo > chunk) todo = chunk;
-        if (esp_codec_dev_read(s_mic_dev, pcm + pos, (int)todo) != ESP_CODEC_DEV_OK) {
+        int ret = -1;
+        if (!s_rx_mux || xSemaphoreTake(s_rx_mux, pdMS_TO_TICKS(100)) == pdTRUE) {
+            ret = esp_codec_dev_read(s_mic_dev, pcm + pos, (int)todo);
+            if (s_rx_mux) xSemaphoreGive(s_rx_mux);
+        }
+        if (ret != ESP_CODEC_DEV_OK) {
             break;
         }
         /* Update live VU meters while recording */
@@ -688,20 +704,28 @@ static void record_and_replay(uint32_t duration_ms)
     }
 
     /* 2. Replay through speaker */
-    s_state = BSP_AUDIO_STATE_PLAYING_REC;
     s_mic1_lvl = 0;
     s_mic2_lvl = 0;
-    pos = 0;
-    while (pos < total_bytes) {
-        size_t todo = total_bytes - pos;
-        if (todo > chunk) todo = chunk;
-        esp_codec_dev_write(s_spk_dev, pcm + pos, (int)todo);
-        pos += todo;
+    if (!s_ai_session && pos > 0) {
+        s_state = BSP_AUDIO_STATE_PLAYING_REC;
+        size_t rec_len = pos;
+        pos = 0;
+        while (pos < rec_len && !s_ai_session) {
+            size_t todo = rec_len - pos;
+            if (todo > chunk) todo = chunk;
+            if (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(100)) == pdTRUE) {
+                esp_codec_dev_write(s_spk_dev, pcm + pos, (int)todo);
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+            }
+            pos += todo;
+        }
+        /* Flush silence tail */
+        if (!s_ai_session && (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(50)) == pdTRUE)) {
+            uint8_t silence[512] = {0};
+            esp_codec_dev_write(s_spk_dev, silence, sizeof(silence));
+            if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+        }
     }
-
-    /* Flush silence tail */
-    uint8_t silence[512] = {0};
-    esp_codec_dev_write(s_spk_dev, silence, sizeof(silence));
 
     heap_caps_free(pcm);
 }
@@ -731,7 +755,7 @@ static void audio_worker_task(void *arg)
             continue;
         }
 
-        if (bits & AUDIO_CMD_TICK) {
+        if ((bits & AUDIO_CMD_TICK) && !s_ai_session) {
             if (s_spk_ready && s_spk_dev && s_volume > 0 &&
                 (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(20)) == pdTRUE)) {
                 int64_t now_us = esp_timer_get_time();
@@ -758,57 +782,76 @@ static void audio_worker_task(void *arg)
                 }
                 if (s_tx_mux) xSemaphoreGive(s_tx_mux);
             }
-            continue;
         }
 
-        if (bits & AUDIO_CMD_BOUND) {
-            if (s_spk_ready && s_spk_dev && s_volume > 0) {
+        if ((bits & AUDIO_CMD_BOUND) && !s_ai_session) {
+            if (s_spk_ready && s_spk_dev && s_volume > 0 &&
+                (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(30)) == pdTRUE)) {
                 esp_codec_dev_write(s_spk_dev, s_bound_pcm, sizeof(s_bound_pcm));
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
             }
-            continue;
         }
 
-        if (bits & AUDIO_CMD_DICE) {
-            play_dice_clack_poly();
-            continue;
+        if ((bits & AUDIO_CMD_DICE) && !s_ai_session) {
+            if (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+                play_dice_clack_poly();
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+            }
         }
 
-        if (bits & AUDIO_CMD_WOODFISH) {
-            play_woodfish_strike();
-            continue;
+        if ((bits & AUDIO_CMD_WOODFISH) && !s_ai_session) {
+            if (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+                play_woodfish_strike();
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+            }
         }
 
-        if (bits & AUDIO_CMD_PRESS) {
-            play_mono_pcm_clip(s_apple_press_pcm, APPLE_PRESS_PCM_FRAMES);
-            continue;
+        if ((bits & AUDIO_CMD_PRESS) && !s_ai_session) {
+            if (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+                play_mono_pcm_clip(s_apple_press_pcm, APPLE_PRESS_PCM_FRAMES);
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+            }
         }
 
-        if (bits & AUDIO_CMD_SUCCESS) {
-            s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
-            play_mono_pcm_clip(s_apple_success_pcm, APPLE_SUCCESS_PCM_FRAMES);
-            s_state = BSP_AUDIO_STATE_IDLE;
-            continue;
+        if ((bits & AUDIO_CMD_SUCCESS) && !s_ai_session) {
+            if (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(100)) == pdTRUE) {
+                if (!s_ai_session) {
+                    s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
+                    play_mono_pcm_clip(s_apple_success_pcm, APPLE_SUCCESS_PCM_FRAMES);
+                    if (!s_ai_session) s_state = BSP_AUDIO_STATE_IDLE;
+                }
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+            }
         }
 
-        if (bits & AUDIO_CMD_TIMER_DONE) {
-            s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
-            play_timer_done_chime();
-            s_state = BSP_AUDIO_STATE_IDLE;
-            continue;
+        if ((bits & AUDIO_CMD_TIMER_DONE) && !s_ai_session) {
+            if (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(100)) == pdTRUE) {
+                if (!s_ai_session) {
+                    s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
+                    play_timer_done_chime();
+                    if (!s_ai_session) s_state = BSP_AUDIO_STATE_IDLE;
+                }
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+            }
         }
 
-        if (bits & AUDIO_CMD_CHIME) {
-            s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
-            play_pleasant_chime();
-            s_state = BSP_AUDIO_STATE_IDLE;
-            continue;
+        if ((bits & AUDIO_CMD_CHIME) && !s_ai_session) {
+            if (!s_tx_mux || xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(100)) == pdTRUE) {
+                if (!s_ai_session) {
+                    s_state = BSP_AUDIO_STATE_PLAYING_CHIME;
+                    play_pleasant_chime();
+                    if (!s_ai_session) s_state = BSP_AUDIO_STATE_IDLE;
+                }
+                if (s_tx_mux) xSemaphoreGive(s_tx_mux);
+            }
         }
 
-        if (bits & AUDIO_CMD_REC_REPLAY) {
+        if ((bits & AUDIO_CMD_REC_REPLAY) && !s_ai_session) {
             record_and_replay(s_rec_ms);
-            s_state = BSP_AUDIO_STATE_IDLE;
-            continue;
+            if (!s_ai_session) s_state = BSP_AUDIO_STATE_IDLE;
         }
+
+        if (s_ai_session) continue;
 
         if (s_monitor_en && s_mic_ready && s_mic_dev) {
             int ret = -1;

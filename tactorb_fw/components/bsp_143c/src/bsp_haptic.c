@@ -515,10 +515,10 @@ static esp_err_t aw_upload_waveform_library(uint16_t freq_hz)
     ESP_RETURN_ON_ERROR(aw_update_bits(REG_SYSCTRL3, 0x04, 0x04), TAG, "RAMINIT ON");
     vTaskDelay(pdMS_TO_TICKS(2));
 
-    ESP_RETURN_ON_ERROR(aw_write(REG_BASEADDRH, (uint8_t)(AW86927_RAM_BASE >> 8)), TAG, "BASEH");
-    ESP_RETURN_ON_ERROR(aw_write(REG_BASEADDRL, (uint8_t)(AW86927_RAM_BASE & 0xFF)), TAG, "BASEL");
-    ESP_RETURN_ON_ERROR(aw_write(REG_RAMADDRH, (uint8_t)(AW86927_RAM_BASE >> 8)), TAG, "RAMH");
-    ESP_RETURN_ON_ERROR(aw_write(REG_RAMADDRL, (uint8_t)(AW86927_RAM_BASE & 0xFF)), TAG, "RAML");
+    esp_err_t err = aw_write(REG_BASEADDRH, (uint8_t)(AW86927_RAM_BASE >> 8));
+    if (err == ESP_OK) err = aw_write(REG_BASEADDRL, (uint8_t)(AW86927_RAM_BASE & 0xFF));
+    if (err == ESP_OK) err = aw_write(REG_RAMADDRH, (uint8_t)(AW86927_RAM_BASE >> 8));
+    if (err == ESP_OK) err = aw_write(REG_RAMADDRL, (uint8_t)(AW86927_RAM_BASE & 0xFF));
 
     /* Version byte + one 4-byte [start_h, start_l, end_h, end_l] header per wave */
     uint8_t hdr[1 + HAP_LIB_WAVES * 4];
@@ -529,25 +529,32 @@ static esp_err_t aw_upload_waveform_library(uint16_t freq_hz)
         hdr[1 + i * 4 + 2] = (uint8_t)(end[i] >> 8);
         hdr[1 + i * 4 + 3] = (uint8_t)(end[i] & 0xFF);
     }
-    ESP_RETURN_ON_ERROR(aw_write_ram_chunk(hdr, sizeof(hdr)), TAG, "LIB hdr");
+    if (err == ESP_OK) err = aw_write_ram_chunk(hdr, sizeof(hdr));
 
     /* Pass 2: re-synthesize each wave (deterministic) and stream its data. */
-    for (int i = 0; i < HAP_LIB_WAVES; i++) {
+    for (int i = 0; i < HAP_LIB_WAVES && err == ESP_OK; i++) {
         bool loop_inf = false;
         uint32_t dur_ms = 0;
         size_t n = synth_waveform(s_lib_effects[i], freq_hz, &loop_inf, &dur_ms);
-        if (n != len[i]) return ESP_ERR_INVALID_STATE; /* synth must be deterministic */
-        ESP_RETURN_ON_ERROR(aw_write_ram_chunk(s_wave_buf, n), TAG, "LIB data");
+        if (n != len[i]) {
+            err = ESP_ERR_INVALID_STATE; /* synth must be deterministic */
+            break;
+        }
+        err = aw_write_ram_chunk(s_wave_buf, n);
     }
 
-    /* Trigger VBAT detect while RAMINIT=1 (matches official driver) */
-    aw_update_bits(REG_DETCFG2, 0x78, 0x00); /* DET_SEQ0 = VBAT (0) */
-    aw_update_bits(REG_DETCFG1, 0x03, 0x01); /* DET_GO = DET_SEQ0 */
-    vTaskDelay(pdMS_TO_TICKS(3));
-    aw_update_bits(REG_DETCFG1, 0x03, 0x00); /* DET_GO = NA */
+    if (err == ESP_OK) {
+        /* Trigger VBAT detect while RAMINIT=1 (matches official driver) */
+        aw_update_bits(REG_DETCFG2, 0x78, 0x00); /* DET_SEQ0 = VBAT (0) */
+        aw_update_bits(REG_DETCFG1, 0x03, 0x01); /* DET_GO = DET_SEQ0 */
+        vTaskDelay(pdMS_TO_TICKS(3));
+        aw_update_bits(REG_DETCFG1, 0x03, 0x00); /* DET_GO = NA */
+    }
 
-    /* Disable SRAM init */
-    ESP_RETURN_ON_ERROR(aw_update_bits(REG_SYSCTRL3, 0x04, 0x00), TAG, "RAMINIT OFF");
+    /* Always disable SRAM init before returning so the IC never stays stuck in RAMINIT */
+    esp_err_t off_err = aw_update_bits(REG_SYSCTRL3, 0x04, 0x00);
+    if (err != ESP_OK) return err;
+    if (off_err != ESP_OK) return off_err;
     ESP_LOGI(TAG, "Waveform library uploaded: %d waves, %u bytes @ %uHz",
              HAP_LIB_WAVES, (unsigned)(addr - AW86927_RAM_BASE), (unsigned)freq_hz);
     return ESP_OK;
@@ -817,8 +824,8 @@ static esp_err_t aw_f0_detect_once(uint16_t preset_hz, uint16_t *out_f0_hz,
         /* EN_F0_DET=1 + SIN_MODE=1 (cos) */
         err = aw_update_bits(REG_CONTCFG1, 0x30, 0x30);
         if (err != ESP_OK) break;
-        /* AUTO_BST=1 + BRK_EN=1 + PLAY_MODE=2 (CONT) */
-        err = aw_update_bits(REG_PLAYCFG3, 0x17, 0x16);
+        /* AUTO_BST=(!s_bypass_mode) + BRK_EN=1 + PLAY_MODE=2 (CONT) */
+        err = aw_update_bits(REG_PLAYCFG3, 0x17, s_bypass_mode ? 0x06 : 0x16);
         if (err != ESP_OK) break;
 
         uint8_t dummy = 0;
@@ -1218,7 +1225,11 @@ static void haptic_worker_task(void *arg)
          * F0 calibration) since the last upload. A tap is then just GO. */
         if (s_lib_dirty) {
             if (aw_upload_waveform_library(freq) != ESP_OK) {
-                ESP_LOGW(TAG, "Waveform library rebuild failed, tap dropped");
+                ESP_LOGW(TAG, "Waveform library rebuild failed; triggering fault recovery");
+                portENTER_CRITICAL(&s_lock);
+                s_playing = false;
+                portEXIT_CRITICAL(&s_lock);
+                aw_lock("waveform library upload failed");
                 continue;
             }
             portENTER_CRITICAL(&s_lock);

@@ -68,6 +68,8 @@ static bool s_roam_tried = false;
 static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
 static httpd_handle_t s_httpd = NULL;
+static SemaphoreHandle_t s_portal_mu = NULL;
+static SemaphoreHandle_t s_sntp_mu = NULL;
 static volatile bool s_dns_run = false;
 static volatile TaskHandle_t s_dns_task = NULL;
 static bool s_stop_pending;
@@ -363,6 +365,9 @@ static void sntp_sync_cb(struct timeval *tv)
 
 static void sntp_start_or_restart(void)
 {
+    if (s_sntp_mu && xSemaphoreTake(s_sntp_mu, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return;
+    }
     if (s_sntp_started) {
         esp_netif_sntp_deinit();
         s_sntp_started = false;
@@ -382,13 +387,21 @@ static void sntp_start_or_restart(void)
         s_sntp_started = true;
         ESP_LOGI(TAG, "SNTP started (ntp.aliyun.com)");
     }
+    if (s_sntp_mu) xSemaphoreGive(s_sntp_mu);
 }
 
 /* ================= Wi-Fi Event Handler ================= */
 
 static void wifi_apply_sta_and_connect(void)
 {
-    if (s_saved_ssid[0] == '\0') {
+    char ssid[33] = {0};
+    char pass[65] = {0};
+    portENTER_CRITICAL(&s_lock);
+    memcpy(ssid, s_saved_ssid, sizeof(ssid));
+    memcpy(pass, s_saved_pass, sizeof(pass));
+    portEXIT_CRITICAL(&s_lock);
+
+    if (ssid[0] == '\0') {
         portENTER_CRITICAL(&s_lock);
         s_st.state = BSP_WIFI_STATE_UNCONFIGURED;
         s_st.ip_str[0] = '\0';
@@ -398,13 +411,13 @@ static void wifi_apply_sta_and_connect(void)
     }
 
     wifi_config_t wcfg = {0};
-    size_t slen = strlen(s_saved_ssid);
+    size_t slen = strlen(ssid);
     if (slen > sizeof(wcfg.sta.ssid)) slen = sizeof(wcfg.sta.ssid);
-    memcpy(wcfg.sta.ssid, s_saved_ssid, slen);
-    size_t plen = strlen(s_saved_pass);
+    memcpy(wcfg.sta.ssid, ssid, slen);
+    size_t plen = strlen(pass);
     if (plen > sizeof(wcfg.sta.password)) plen = sizeof(wcfg.sta.password);
-    memcpy(wcfg.sta.password, s_saved_pass, plen);
-    wcfg.sta.threshold.authmode = (s_saved_pass[0] != '\0') ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    memcpy(wcfg.sta.password, pass, plen);
+    wcfg.sta.threshold.authmode = (pass[0] != '\0') ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     wcfg.sta.pmf_cfg.capable = true;
     wcfg.sta.pmf_cfg.required = false;
 
@@ -419,7 +432,7 @@ static void wifi_apply_sta_and_connect(void)
 
     esp_wifi_set_config(WIFI_IF_STA, &wcfg);
     esp_wifi_connect();
-    ESP_LOGI(TAG, "Connecting STA to '%s'...", s_saved_ssid);
+    ESP_LOGI(TAG, "Connecting STA to '%s'...", ssid);
 }
 
 static void wifi_roam_pick_from_scan(void)
@@ -801,9 +814,10 @@ static esp_err_t http_scan_get(httpd_req_t *req)
         char esc[68];
         size_t ep = 0;
         for (size_t k = 0; recs[i].ssid[k] && ep + 2 < sizeof(esc); k++) {
-            char c = (char)recs[i].ssid[k];
+            unsigned char c = recs[i].ssid[k];
+            if (c < 0x20) continue; /* strip JSON control chars */
             if (c == '"' || c == '\\') esc[ep++] = '\\';
-            esc[ep++] = c;
+            esc[ep++] = (char)c;
         }
         esc[ep] = '\0';
         bool known = ring_has_ssid((const char *)recs[i].ssid);
@@ -842,9 +856,10 @@ static esp_err_t http_saved_get(httpd_req_t *req)
         char esc[68];
         size_t ep = 0;
         for (size_t k = 0; snap->items[i].ssid[k] && ep + 2 < sizeof(esc); k++) {
-            char c = snap->items[i].ssid[k];
+            unsigned char c = (unsigned char)snap->items[i].ssid[k];
+            if (c < 0x20) continue; /* strip JSON control chars */
             if (c == '"' || c == '\\') esc[ep++] = '\\';
-            esc[ep++] = c;
+            esc[ep++] = (char)c;
         }
         esc[ep] = '\0';
         int n = snprintf(json + pos, 768 - pos, "%s{\"s\":\"%s\",\"cur\":%s}",
@@ -1088,8 +1103,10 @@ esp_err_t bsp_wifi_time_init(void)
     err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) goto out;
 
-    s_sta_netif = esp_netif_create_default_wifi_sta();
-    s_ap_netif = esp_netif_create_default_wifi_ap();
+    if (!s_portal_mu) s_portal_mu = xSemaphoreCreateMutex();
+    if (!s_sntp_mu) s_sntp_mu = xSemaphoreCreateMutex();
+    if (!s_sta_netif) s_sta_netif = esp_netif_create_default_wifi_sta();
+    if (!s_ap_netif) s_ap_netif = esp_netif_create_default_wifi_ap();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&cfg);
@@ -1134,11 +1151,22 @@ esp_err_t bsp_wifi_time_start_portal(void)
     if (!s_inited) {
         ESP_RETURN_ON_ERROR(bsp_wifi_time_init(), TAG, "lazy init");
     }
+    if (s_portal_mu && xSemaphoreTake(s_portal_mu, pdMS_TO_TICKS(1500)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t ret = ESP_FAIL;
     portENTER_CRITICAL(&s_lock);
     bool stopping = s_stop_pending;
     portEXIT_CRITICAL(&s_lock);
-    if (stopping) return ESP_ERR_INVALID_STATE;
-    if (s_httpd) return ESP_OK; /* already running */
+    if (stopping) {
+        ret = ESP_ERR_INVALID_STATE;
+        goto done;
+    }
+    if (s_httpd) {
+        ret = ESP_OK; /* already running */
+        goto done;
+    }
 
     portENTER_CRITICAL(&s_lock);
     s_st.state = BSP_WIFI_STATE_PORTAL;
@@ -1146,7 +1174,8 @@ esp_err_t bsp_wifi_time_start_portal(void)
     portEXIT_CRITICAL(&s_lock);
 
     esp_wifi_disconnect();
-    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), TAG, "set APSTA");
+    ret = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (ret != ESP_OK) goto rollback;
 
     wifi_config_t ap_cfg = {0};
     snprintf((char *)ap_cfg.ap.ssid, sizeof(ap_cfg.ap.ssid), "%s", PORTAL_AP_SSID);
@@ -1154,7 +1183,8 @@ esp_err_t bsp_wifi_time_start_portal(void)
     ap_cfg.ap.channel = 1;
     ap_cfg.ap.max_connection = 4;
     ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
-    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg), TAG, "set AP cfg");
+    ret = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+    if (ret != ESP_OK) goto rollback;
 
     /* Start Captive Portal DNS task */
     if (!s_dns_task) {
@@ -1167,7 +1197,8 @@ esp_err_t bsp_wifi_time_start_portal(void)
     hcfg.max_uri_handlers = 14;
     hcfg.stack_size = 6144; /* form bodies + JSON escape buffers live on this stack */
     hcfg.lru_purge_enable = true;
-    if (httpd_start(&s_httpd, &hcfg) == ESP_OK) {
+    ret = httpd_start(&s_httpd, &hcfg);
+    if (ret == ESP_OK) {
         static const httpd_uri_t uri_root = { .uri = "/", .method = HTTP_GET, .handler = http_root_get };
         static const httpd_uri_t uri_scan = { .uri = "/scan", .method = HTTP_GET, .handler = http_scan_get };
         static const httpd_uri_t uri_saved = { .uri = "/saved", .method = HTTP_GET, .handler = http_saved_get };
@@ -1190,9 +1221,20 @@ esp_err_t bsp_wifi_time_start_portal(void)
         httpd_register_uri_handler(s_httpd, &uri_ios);
         httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, http_404_redirect);
         ESP_LOGI(TAG, "Captive Portal started: SSID='%s' http://192.168.4.1", PORTAL_AP_SSID);
-        return ESP_OK;
+        goto done;
     }
-    return ESP_FAIL;
+
+rollback:
+    s_dns_run = false;
+    for (int i = 0; i < 10 && s_dns_task; ++i) vTaskDelay(pdMS_TO_TICKS(50));
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    portENTER_CRITICAL(&s_lock);
+    s_st.state = s_saved_ssid[0] ? BSP_WIFI_STATE_CONNECTING : BSP_WIFI_STATE_UNCONFIGURED;
+    snprintf(s_st.status_msg, sizeof(s_st.status_msg), s_saved_ssid[0] ? "连接中…" : "未配置");
+    portEXIT_CRITICAL(&s_lock);
+done:
+    if (s_portal_mu) xSemaphoreGive(s_portal_mu);
+    return ret;
 }
 
 esp_err_t bsp_wifi_time_stop_portal(void)
@@ -1202,8 +1244,14 @@ esp_err_t bsp_wifi_time_stop_portal(void)
 
 static esp_err_t portal_stop_now(void)
 {
+    if (s_portal_mu && xSemaphoreTake(s_portal_mu, pdMS_TO_TICKS(1500)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
     if (s_httpd) {
-        ESP_RETURN_ON_ERROR(httpd_stop(s_httpd), TAG, "stop HTTP server");
+        esp_err_t herr = httpd_stop(s_httpd);
+        if (herr != ESP_OK) {
+            ESP_LOGW(TAG, "httpd_stop returned %s; continuing cleanup", esp_err_to_name(herr));
+        }
         s_httpd = NULL;
     }
     s_dns_run = false;
@@ -1212,14 +1260,16 @@ static esp_err_t portal_stop_now(void)
     if (s_inited) {
         esp_wifi_set_mode(WIFI_MODE_STA);
         portENTER_CRITICAL(&s_lock);
-        s_st.state = s_saved_ssid[0] ? BSP_WIFI_STATE_CONNECTING : BSP_WIFI_STATE_UNCONFIGURED;
+        bool has_saved = (s_saved_ssid[0] != '\0');
+        s_st.state = has_saved ? BSP_WIFI_STATE_CONNECTING : BSP_WIFI_STATE_UNCONFIGURED;
         snprintf(s_st.status_msg, sizeof(s_st.status_msg),
-                 s_saved_ssid[0] ? "连接中…" : "未配置");
+                 has_saved ? "连接中…" : "未配置");
         portEXIT_CRITICAL(&s_lock);
-        if (s_saved_ssid[0]) {
+        if (has_saved) {
             wifi_apply_sta_and_connect();
         }
     }
+    if (s_portal_mu) xSemaphoreGive(s_portal_mu);
     ESP_LOGI(TAG, "Captive Portal stopped");
     return ESP_OK;
 }

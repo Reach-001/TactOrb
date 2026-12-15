@@ -60,6 +60,9 @@ bool app_ui_is_dark(void);
 /** Current page (for diagnostics / logging). */
 app_ui_page_t app_ui_get_page(void);
 
+/** True when display is currently in low-power AOD (ambient) mode. Thread-safe read. */
+bool app_ui_is_ambient(void);
+
 /** Request navigation to a page (from a page button). `param` is an
  * optional string (e.g. stub title); it is copied. Safe to call from
  * LVGL event handlers. */

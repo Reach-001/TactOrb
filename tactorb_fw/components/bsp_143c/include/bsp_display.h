@@ -22,6 +22,7 @@ typedef struct {
 esp_err_t bsp_display_init(void);
 esp_err_t bsp_display_set_brightness(uint8_t percent);
 uint8_t bsp_display_get_brightness(void);
+esp_err_t bsp_display_sleep(void);
 
 bool bsp_display_lock(uint32_t timeout_ms);
 void bsp_display_unlock(void);

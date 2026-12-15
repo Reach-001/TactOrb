@@ -397,6 +397,15 @@ static void activate_selected(bool immediate)
 static void enter_done_stage(void)
 {
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    if (s_drag && s_drag_axis == 1) {
+        /* Snap horizontal back-drag cleanly back to x=0 before locking into WST_DONE */
+        s_drag = false;
+        s_drag_axis = 0;
+        app_ui_finish_drag_page_x(1, false);
+    } else {
+        s_drag = false;
+        s_drag_axis = 0;
+    }
     s_stage = WST_DONE;
     s_switching = false;
     s_ce_arm_ms = 0;
@@ -472,6 +481,7 @@ static void card_touch_cb(lv_event_t *e)
             /* Subtle live anticipation on the next card peeking above */
             int mid_idx = (s_sel + 1) % CARD_COUNT;
             if (s_cards[mid_idx]) {
+                lv_anim_del(s_cards[mid_idx], anim_y_cb);
                 int peek = (clamped < 0) ? ((abs_c * 14) / 115) : -((abs_c * 6) / 115);
                 lv_obj_set_y(s_cards[mid_idx], (lv_coord_t)(s_slot_y[1] + peek));
             }
@@ -890,6 +900,11 @@ void app_ui_pages_wallet_quick_switch(void)
 
     s_stage = WST_LIVE;
     s_ce_arm_ms = 0;
+    if (s_done_badge) lv_obj_add_flag(s_done_badge, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < CARD_COUNT; i++) {
+        if (s_cards[i]) lv_obj_clear_flag(s_cards[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_sub_hint_lbl) lv_obj_clear_flag(s_sub_hint_lbl, LV_OBJ_FLAG_HIDDEN);
     layout_stack(true, false);
     start_nfc_switch_now(&s_defs[s_sel]);
     ESP_LOGI(TAG, "WALLET quick-synced to active card=%d mode=%d", s_sel, (int)s_defs[s_sel].mode);

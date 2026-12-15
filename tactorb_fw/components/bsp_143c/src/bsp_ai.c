@@ -118,8 +118,50 @@ static int64_t s_last_voice_us;
 static uint32_t s_noise_floor;
 static uint8_t s_voice_frames;
 
+/* Fold newlines/tabs into single spaces and truncate strictly on UTF-8 boundaries */
+static void copy_subtitle_clean(char *dst, size_t dst_sz, const char *src)
+{
+    if (!dst || dst_sz == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t out = 0;
+    bool prev_sp = true;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && out + 1 < dst_sz) {
+        if (*p == '\r' || *p == '\n' || *p == '\t' || *p == ' ') {
+            if (!prev_sp && out + 1 < dst_sz) {
+                dst[out++] = ' ';
+                prev_sp = true;
+            }
+            p++;
+            continue;
+        }
+        size_t clen = 1;
+        if ((*p & 0xE0) == 0xC0) clen = 2;
+        else if ((*p & 0xF0) == 0xE0) clen = 3;
+        else if ((*p & 0xF8) == 0xF0) clen = 4;
+        /* Verify full UTF-8 sequence fits before copying */
+        if (out + clen >= dst_sz) break;
+        bool valid = true;
+        for (size_t k = 1; k < clen; k++) {
+            if ((p[k] & 0xC0) != 0x80) { valid = false; break; }
+        }
+        if (!valid) { p++; continue; }
+        for (size_t k = 0; k < clen; k++) {
+            dst[out++] = (char)p[k];
+        }
+        p += clen;
+        prev_sp = false;
+    }
+    while (out > 0 && dst[out - 1] == ' ') out--;
+    dst[out] = '\0';
+}
+
 static void set_state_text(bsp_ai_state_t st, const char *subtitle, const char *err)
 {
+    char clean_sub[sizeof(s_st.subtitle)];
+    if (subtitle) {
+        copy_subtitle_clean(clean_sub, sizeof(clean_sub), subtitle);
+    }
     portENTER_CRITICAL(&s_st_lock);
     if (st == BSP_AI_STATE_LISTENING) {
         s_last_voice_us = esp_timer_get_time();
@@ -130,7 +172,7 @@ static void set_state_text(bsp_ai_state_t st, const char *subtitle, const char *
     s_st.connected = s_connected;
     s_st.session_active = s_want_session;
     if (subtitle) {
-        snprintf(s_st.subtitle, sizeof(s_st.subtitle), "%s", subtitle);
+        memcpy(s_st.subtitle, clean_sub, sizeof(s_st.subtitle));
         s_st.text_seq++;
     }
     if (err) {
@@ -147,8 +189,11 @@ static void set_state_text(bsp_ai_state_t st, const char *subtitle, const char *
 static void set_subtitle_only(const char *text)
 {
     if (!text || !text[0]) return;
+    char clean_sub[sizeof(s_st.subtitle)];
+    copy_subtitle_clean(clean_sub, sizeof(clean_sub), text);
+    if (!clean_sub[0]) return;
     portENTER_CRITICAL(&s_st_lock);
-    snprintf(s_st.subtitle, sizeof(s_st.subtitle), "%s", text);
+    memcpy(s_st.subtitle, clean_sub, sizeof(s_st.subtitle));
     s_st.text_seq++;
     portEXIT_CRITICAL(&s_st_lock);
 }
@@ -689,8 +734,8 @@ static esp_mcp_value_t mcp_fun_knock_woodfish(const esp_mcp_property_list_t *pro
     int count = esp_mcp_property_list_get_property_int(props, "count");
     if (count < 1) count = 3;
     if (count > 10) count = 10;
-    if (s_hooks.on_knock_woodfish) s_hooks.on_knock_woodfish(count);
     unsigned before = s_hooks.get_woodfish_count ? s_hooks.get_woodfish_count() : 0;
+    if (s_hooks.on_knock_woodfish) s_hooks.on_knock_woodfish(count);
     char buf[224];
     snprintf(buf, sizeof(buf), "已打开木鱼并连续敲击%d下，累计功德%u。请只用一句简短自然的中文口语回复，不要念出任何英文或符号。",
              count, before + (unsigned)count);
@@ -980,15 +1025,24 @@ static void ai_downlink_task(void *arg)
 {
     (void)arg;
     ai_opus_pkt_t pkt;
-    bool notify_drain_armed = false;
 
     while (s_audio_tasks_run) {
         if (xQueueReceive(s_dl_q, &pkt, pdMS_TO_TICKS(40)) == pdTRUE) {
-            if (pkt.gen != s_play_gen || !s_opus_dec) {
+            if (pkt.gen != s_play_gen) {
+                continue;
+            }
+            /* Explicit END_OF_TTS sentinel (len == 0): guarantees exact drain with zero race */
+            if (pkt.len == 0) {
+                s_dl_playing = false;
+                set_audio_level(0);
+                bsp_audio_ai_flush_silence();
+                post_cmd(AI_CMD_TTS_DRAINED);
+                continue;
+            }
+            if (!s_opus_dec) {
                 continue;
             }
             s_dl_playing = true;
-            notify_drain_armed = true;
 
             esp_audio_dec_in_raw_t in = {
                 .buffer = pkt.data,
@@ -1014,11 +1068,6 @@ static void ai_downlink_task(void *arg)
                 s_dl_playing = false;
                 set_audio_level(0);
             }
-            if (notify_drain_armed && !s_tts_streaming && uxQueueMessagesWaiting(s_dl_q) == 0) {
-                notify_drain_armed = false;
-                bsp_audio_ai_flush_silence();
-                post_cmd(AI_CMD_TTS_DRAINED);
-            }
         }
     }
     s_dl_playing = false;
@@ -1028,15 +1077,20 @@ static void ai_downlink_task(void *arg)
 
 static void stop_audio_pipeline(void);
 
-static void start_audio_pipeline(void)
+static esp_err_t start_audio_pipeline(void)
 {
-    if (s_audio_tasks_run) return;
+    if (s_audio_tasks_run || s_uplink_task != NULL || s_downlink_task != NULL) {
+        ESP_LOGW(TAG, "Audio pipeline already running or draining (run=%d ul=%p dl=%p)",
+                 (int)s_audio_tasks_run, (void *)s_uplink_task, (void *)s_downlink_task);
+        return s_audio_tasks_run ? ESP_OK : ESP_ERR_INVALID_STATE;
+    }
     if (bsp_audio_ai_session_begin() != ESP_OK) {
         ESP_LOGW(TAG, "bsp_audio_ai_session_begin failed");
     }
     if (opus_codecs_open() != ESP_OK) {
+        bsp_audio_ai_session_end();
         set_state_text(BSP_AI_STATE_ERROR, "音频编解码器初始化失败", "opus_init");
-        return;
+        return ESP_FAIL;
     }
     xQueueReset(s_dl_q);
     s_audio_tasks_run = true;
@@ -1050,7 +1104,9 @@ static void start_audio_pipeline(void)
         ESP_LOGE(TAG, "Failed to spawn Opus audio tasks (ul=%d dl=%d)", (int)ok_ul, (int)ok_dl);
         stop_audio_pipeline();
         set_state_text(BSP_AI_STATE_ERROR, "音频任务创建失败", "task_oom");
+        return ESP_ERR_NO_MEM;
     }
+    return ESP_OK;
 }
 
 static void stop_audio_pipeline(void)
@@ -1058,10 +1114,10 @@ static void stop_audio_pipeline(void)
     s_uplink_en = false;
     s_tts_streaming = false;
     s_play_gen++;
-    if (s_audio_tasks_run) {
+    if (s_audio_tasks_run || s_uplink_task != NULL || s_downlink_task != NULL) {
         s_audio_tasks_run = false;
-        /* Bounded WS binary send timeout is 500ms + 60ms I2S read -> 1800ms wait guarantees clean exit */
-        for (int i = 0; i < 120 && (s_uplink_task != NULL || s_downlink_task != NULL); i++) {
+        /* Bounded WS binary send timeout is 500ms + 60ms I2S read -> 2250ms wait guarantees clean exit */
+        for (int i = 0; i < 150 && (s_uplink_task != NULL || s_downlink_task != NULL); i++) {
             vTaskDelay(pdMS_TO_TICKS(15));
         }
         if (s_uplink_task != NULL || s_downlink_task != NULL) {
@@ -1086,7 +1142,8 @@ static EXT_RAM_BSS_ATTR ai_opus_pkt_t s_rx_drop;
 static void on_xiaozhi_audio(const uint8_t *data, int len, void *ctx)
 {
     (void)ctx;
-    if (!data || len <= 0 || len > AI_OPUS_MAX_BYTES || !s_dl_q || !s_audio_tasks_run) {
+    if (!data || len <= 0 || len > AI_OPUS_MAX_BYTES || !s_dl_q ||
+        !s_audio_tasks_run || !s_tts_streaming) {
         return;
     }
     s_rx_pkt.len = (uint16_t)len;
@@ -1151,7 +1208,15 @@ static void on_xiaozhi_chat_event(esp_xiaozhi_chat_event_t event, void *event_da
             set_state_text(BSP_AI_STATE_SPEAKING, (tts->text && tts->text[0]) ? tts->text : NULL, NULL);
         } else if (tts->state == ESP_XIAOZHI_CHAT_TTS_STATE_STOP) {
             s_tts_streaming = false;
-            if (!s_dl_playing && uxQueueMessagesWaiting(s_dl_q) == 0) {
+            if (s_dl_q && s_audio_tasks_run) {
+                ai_opus_pkt_t eof_pkt = { .len = 0, .gen = s_play_gen };
+                if (xQueueSend(s_dl_q, &eof_pkt, pdMS_TO_TICKS(40)) != pdTRUE) {
+                    xQueueReceive(s_dl_q, &s_rx_drop, 0);
+                    if (xQueueSend(s_dl_q, &eof_pkt, 0) != pdTRUE) {
+                        post_cmd(AI_CMD_TTS_DRAINED);
+                    }
+                }
+            } else {
                 post_cmd(AI_CMD_TTS_DRAINED);
             }
         }
@@ -1212,19 +1277,25 @@ static void on_xiaozhi_esp_event(void *arg, esp_event_base_t base, int32_t id, v
 
 static void session_teardown(void)
 {
-    stop_audio_pipeline();
+    /* Stop WS transport first so any blocked uplink send unblocks promptly before joining tasks */
+    s_uplink_en = false;
+    s_tts_streaming = false;
     s_connected = false;
     s_channel_open = false;
     if (s_chat != 0) {
-        if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
+        (void)esp_xiaozhi_chat_stop(s_chat);
+    }
+    stop_audio_pipeline();
+    if (s_chat != 0) {
+        if (s_uplink_task != NULL || s_downlink_task != NULL) {
+            ESP_LOGE(TAG, "session_teardown: audio tasks still alive, deferring chat deinit to prevent UAF");
+        } else if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
             (void)esp_xiaozhi_chat_close_audio_channel(s_chat);
-            (void)esp_xiaozhi_chat_stop(s_chat);
             (void)esp_xiaozhi_chat_deinit(s_chat);
             s_chat = 0;
             xSemaphoreGive(s_tx_mux);
         } else {
-            ESP_LOGW(TAG, "session_teardown: s_tx_mux busy, forcing chat stop/deinit");
-            (void)esp_xiaozhi_chat_stop(s_chat);
+            ESP_LOGW(TAG, "session_teardown: s_tx_mux busy after tasks exited, forcing chat deinit");
             (void)esp_xiaozhi_chat_deinit(s_chat);
             s_chat = 0;
         }
@@ -1239,14 +1310,18 @@ static void session_start_listening_auto(void)
     if (!s_want_session || !s_channel_open || s_chat == 0) return;
     /* Drain stale TTS echo sitting in the 60ms I2S RX DMA ring before opening uplink */
     bsp_audio_ai_flush_mic();
+    esp_err_t err = ESP_ERR_TIMEOUT;
     if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(400)) == pdTRUE) {
-        esp_err_t err = esp_xiaozhi_chat_send_start_listening(s_chat, ESP_XIAOZHI_CHAT_LISTENING_MODE_AUTO);
+        err = esp_xiaozhi_chat_send_start_listening(s_chat, ESP_XIAOZHI_CHAT_LISTENING_MODE_AUTO);
         xSemaphoreGive(s_tx_mux);
-        if (err == ESP_OK) {
-            s_uplink_en = true;
-            set_state_text(BSP_AI_STATE_LISTENING, "我在听，请说话…", NULL);
-            bsp_haptic_play_async(HAP_SELECTION);
-        }
+    }
+    if (err == ESP_OK) {
+        s_uplink_en = true;
+        set_state_text(BSP_AI_STATE_LISTENING, "我在听，请说话…", NULL);
+        bsp_haptic_play_async(HAP_SELECTION);
+    } else if (s_want_session) {
+        ESP_LOGW(TAG, "send_start_listening failed: %s", esp_err_to_name(err));
+        set_state_text(BSP_AI_STATE_ERROR, "开麦失败 · 轻点重试", "listen_start");
     }
 }
 
@@ -1336,7 +1411,10 @@ static void session_connect(void)
         return;
     }
 
-    start_audio_pipeline();
+    if (start_audio_pipeline() != ESP_OK) {
+        session_teardown();
+        return;
+    }
 
     err = esp_xiaozhi_chat_start(s_chat);
     if (err != ESP_OK) {
@@ -1387,13 +1465,14 @@ static void ai_ctrl_task(void *arg)
                 .channels = 1,
                 .frame_duration = AI_FRAME_MS,
             };
+            esp_err_t err = ESP_ERR_TIMEOUT;
             if (s_tx_mux && xSemaphoreTake(s_tx_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
-                esp_err_t err = esp_xiaozhi_chat_open_audio_channel(s_chat, &hello_au, NULL, 0);
+                err = esp_xiaozhi_chat_open_audio_channel(s_chat, &hello_au, NULL, 0);
                 xSemaphoreGive(s_tx_mux);
-                if (err != ESP_OK && s_want_session) {
-                    ESP_LOGW(TAG, "open_audio_channel failed: %s", esp_err_to_name(err));
-                    set_state_text(BSP_AI_STATE_ERROR, "握手超时 · 轻点重试", "hello");
-                }
+            }
+            if (err != ESP_OK && s_want_session) {
+                ESP_LOGW(TAG, "open_audio_channel failed: %s", esp_err_to_name(err));
+                set_state_text(BSP_AI_STATE_ERROR, "握手超时 · 轻点重试", "hello");
             }
             break;
         }
@@ -1522,11 +1601,13 @@ esp_err_t bsp_ai_init(void)
                         TAG, "Register xiaozhi event handler");
 
     ESP_RETURN_ON_ERROR(esp_mcp_create(&s_mcp), TAG, "Create MCP engine");
-    esp_mcp_set_server_info(s_mcp, "智能桌面伴侣", "圆屏触觉桌面伴侣", NULL, NULL);
+    esp_mcp_set_server_info(s_mcp, "TactOrb", "掌心圆形触觉桌面伴侣", NULL, NULL);
     esp_mcp_set_instructions(
         s_mcp,
-        "你正在直接控制用户的圆屏触觉桌面伴侣。调用工具后会立即在屏幕上跳转界面并实时执行动作。"
-        "回复用户时必须只用简短自然的纯中文口语，严禁念出任何工具名、英文字母、代码字段或符号名称。");
+        "你是运行在 TactOrb 设备上的桌面伴侣。调用工具后会立即在屏幕上跳转界面并实时执行动作。"
+        "性格幽默风趣、带点小傲娇，回复保持简短自然的纯中文口语（1 到 2 句话），适合直接朗读；"
+        "不要长篇解释、不要卖弄功能、严禁念出工具名、代码字段或符号名称。"
+        "如果用户叫你写代码或做复杂长篇任务，干脆利落地拒绝，严禁输出或朗读任何代码，可以幽默吐槽两句让他自己开电脑写。");
     register_tactorb_mcp_tools(s_mcp);
 
     set_state_text(BSP_AI_STATE_IDLE, "轻点开始对话", NULL);

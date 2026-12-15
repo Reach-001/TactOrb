@@ -131,6 +131,11 @@ static uint32_t s_perf_win_ms = 0;
 /* Smoothly interpolated animation envelopes (zero hard state transitions!) */
 static float s_life_env           = 0.0f;
 static float s_dismiss_start_life = 1.0f;
+static bool  s_dismiss_from_wake  = false;
+static int   s_dismiss_front1     = 999;
+static uint32_t s_dismiss_interior_env = 0;
+static int   s_last_front1        = 999;
+static uint32_t s_last_interior_env = 0;
 static float s_shrink_factor      = 1.0f;
 static float s_audio_raw          = 0.0f;
 static float s_audio_smooth       = 0.0f;
@@ -327,7 +332,7 @@ static void pill_apply_layout(void)
             lv_obj_align(s_pill_title, LV_ALIGN_TOP_MID, 0, 0);
         }
         if (s_pill_sub) {
-            lv_obj_set_width(s_pill_sub, 216);
+            lv_obj_set_size(s_pill_sub, 216, 22);
             lv_obj_set_style_text_font(s_pill_sub, UI_FONT_CN_CAPTION, 0);
             lv_obj_set_style_text_color(s_pill_sub, th->muted, 0);
             lv_obj_align(s_pill_sub, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -347,7 +352,7 @@ static void pill_apply_layout(void)
             lv_obj_align(s_pill_title, LV_ALIGN_TOP_MID, 0, 0);
         }
         if (s_pill_sub) {
-            lv_obj_set_width(s_pill_sub, 256);
+            lv_obj_set_size(s_pill_sub, 256, 24);
             lv_obj_set_style_text_font(s_pill_sub, UI_FONT_CN_CAPTION, 0);
             lv_obj_set_style_text_color(s_pill_sub, th->muted, 0);
             lv_obj_align(s_pill_sub, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -757,21 +762,22 @@ static void aura_step_frame(uint32_t now)
     /* 1. Optional standalone offline Demo timeline (zero Wi-Fi/AI dependency!) */
     if (s_demo_mode && s_state != AURA_DISMISS) {
         uint32_t del = now - s_demo_t0_ms;
-        if (del < (uint32_t)s_cfg_wake_ms + AURA_PHASE3_SETTLE_MS) {
+        uint32_t wake_end = (uint32_t)s_cfg_wake_ms + AURA_PHASE3_SETTLE_MS;
+        if (del < wake_end) {
             /* Keep Phase 1-3 2D water-wave sweep 100% unobstructed over the watch face */
-        } else if (del < 3400U) {
+        } else if (del < wake_end + 2600U) {
             if (s_state != AURA_LISTENING) s_state = AURA_LISTENING;
-            float t = (float)(del - 680U) * 0.006f;
+            float t = (float)(del - wake_end) * 0.006f;
             float sim = 38.0f + 36.0f * sinf(t) * sinf(t * 2.3f + 0.7f) + 18.0f * sinf(t * 4.1f);
             s_audio_raw = (sim < 8.0f) ? 8.0f : (sim > 94.0f ? 94.0f : sim);
             app_ui_aura_set_pill("预览 · 聆听中", "模拟麦克风音量联动", app_ui_aura_dismiss);
-        } else if (del < 5200U) {
+        } else if (del < wake_end + 4400U) {
             if (s_state != AURA_THINKING) s_state = AURA_THINKING;
             s_audio_raw = 0.0f;
             app_ui_aura_set_pill("预览 · 思考中", "柔和色彩流动 · 轻点退出", app_ui_aura_dismiss);
-        } else if (del < 7400U) {
+        } else if (del < wake_end + 6600U) {
             if (s_state != AURA_SPEAKING) s_state = AURA_SPEAKING;
-            float t = (float)(del - 5200U) * 0.009f;
+            float t = (float)(del - (wake_end + 4400U)) * 0.009f;
             float sim = 44.0f + 42.0f * fabsf(sinf(t)) * (0.5f + 0.5f * sinf(t * 2.7f));
             s_audio_raw = (sim > 96.0f) ? 96.0f : sim;
             app_ui_aura_set_pill("预览 · 回答中", "模拟语音输出局部律动", app_ui_aura_dismiss);
@@ -930,6 +936,7 @@ static void aura_step_frame(uint32_t now)
             s_life_env = 0.0f;
             s_demo_mode = false;
             s_live_passthrough = false;
+            s_dismiss_from_wake = false;
             if (s_flush_attached) {
                 bsp_display_set_post_blend_cb(NULL);
                 s_flush_attached = false;
@@ -943,6 +950,13 @@ static void aura_step_frame(uint32_t now)
         float inv = 1.0f - u;
         s_shrink_factor = 0.20f + 0.80f * inv * inv;
         s_life_env = s_dismiss_start_life * inv * inv;
+        if (s_dismiss_from_wake) {
+            /* Keep partial wake reach mask and fade mist smoothly instead of flashing unreached rim */
+            wake_sweeping = true;
+            front1 = s_dismiss_front1;
+            interior_env = (uint32_t)((float)s_dismiss_interior_env * inv * inv);
+            full_screen_dirty = true;
+        }
     } else {
         s_life_env += (1.0f - s_life_env) * 0.22f;
         s_shrink_factor += (1.0f - s_shrink_factor) * 0.22f;
@@ -958,6 +972,12 @@ static void aura_step_frame(uint32_t now)
                 s_need_full_clear_once = true;
             }
         }
+    }
+
+    /* Remember latest wake wavefront for seamless mid-wake dismiss */
+    if (s_state == AURA_WAKE) {
+        s_last_front1 = front1;
+        s_last_interior_env = interior_env;
     }
 
     /* 5. Fast 256-angle pre-pass: rich Apple chromatic flow + organic lobe widths */
@@ -1199,8 +1219,13 @@ static void aura_step_frame(uint32_t now)
     }
 
     /* 7. Direct Ping-Pong QSPI DMA Stream on static HOME; Live LVGL flush compositing on sub-pages */
+    bool refresh_now = false;
+    if (!s_live_passthrough && s_bg_snap && !s_bg_valid && !wake_sweeping && s_state != AURA_DISMISS) {
+        /* Recover 60FPS snapshot stream if live_passthrough was turned off during WAKE/DISMISS */
+        capture_bg_snapshot();
+        refresh_now = true;
+    }
     if (s_bg_valid && !s_live_passthrough) {
-        bool refresh_now = false;
         if (s_bg_dirty && !wake_sweeping && s_state != AURA_DISMISS) {
             capture_bg_snapshot();
             refresh_now = true;
@@ -1264,6 +1289,14 @@ void app_ui_aura_init(void)
 
     if (!s_edge_lut || !s_theta_lut || !s_d_lut || !s_grid_rgba) {
         ESP_LOGE(TAG, "Alloc failed for Liquid Aura LUTs");
+        free(s_grid_rgba); s_grid_rgba = NULL;
+        free(s_theta_lut); s_theta_lut = NULL;
+        free(s_edge_lut);  s_edge_lut = NULL;
+        free(s_d_lut);     s_d_lut = NULL;
+        free(s_ux_lut);    s_ux_lut = NULL;
+        free(s_uy_lut);    s_uy_lut = NULL;
+        free(s_rx_q4);     s_rx_q4 = NULL;
+        free(s_ry_q4);     s_ry_q4 = NULL;
         return;
     }
 
@@ -1323,9 +1356,12 @@ static void start_wake_at(int16_t ox, int16_t oy, bool is_center, bool demo_only
     s_phase_t0_ms = now;
     s_last_tick_ms = now;
     s_extra_ripple = false;
+    s_dismiss_from_wake = false;
     s_need_full_clear_once = false;
     s_shrink_factor = 1.0f;
-    if (s_life_env < 0.2f) s_life_env = 0.90f;
+    if (s_life_env < 0.85f) s_life_env = 0.90f;
+    s_base_w_cur = 28.0f;
+    s_var_w_cur  = 16.0f;
     s_audio_raw = 0.0f;
     s_perf_frames = 0;
     s_perf_step_us = 0;
@@ -1398,10 +1434,17 @@ void app_ui_aura_set_audio_level(uint8_t level_pct)
 void app_ui_aura_dismiss(void)
 {
     if (s_state == AURA_IDLE || s_state == AURA_DISMISS) return;
+    bool was_wake = (s_state == AURA_WAKE);
     s_demo_mode = false;
+    s_extra_ripple = false;
     pill_destroy();
     if (s_bg_valid && s_bg_dirty) {
         capture_bg_snapshot();
+    }
+    s_dismiss_from_wake = was_wake;
+    if (was_wake) {
+        s_dismiss_front1 = s_last_front1;
+        s_dismiss_interior_env = s_last_interior_env;
     }
     s_state = AURA_DISMISS;
     s_phase_t0_ms = lv_tick_get();

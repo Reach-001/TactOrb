@@ -130,14 +130,17 @@ esp_err_t bsp_power_read_battery(bsp_battery_info_t *out)
     if (!out || !s_adc_handle) return ESP_ERR_INVALID_ARG;
 
     int sum = 0;
+    int valid = 0;
     const int samples = 8;
     for (int i = 0; i < samples; i++) {
         int raw = 0;
         if (adc_oneshot_read(s_adc_handle, BAT_ADC_CHANNEL, &raw) == ESP_OK) {
             sum += raw;
+            valid++;
         }
     }
-    int avg_raw = sum / samples;
+    if (valid == 0) return ESP_FAIL;
+    int avg_raw = sum / valid;
     int adc_mv = 0;
     if (s_cali_ok) {
         adc_cali_raw_to_voltage(s_cali_handle, avg_raw, &adc_mv);

@@ -229,12 +229,15 @@ static void imu_worker_task(void *arg)
             continue;
         }
         /* Yield shared I2C bus while LRA haptic is firing so AW86927 never
-         * contends with 66Hz IMU bursts (matches diagnostic UI bus quietness). */
-        if (s_vib_blank && !cal_active) {
+         * contends with 66Hz IMU bursts or contaminates calibration. */
+        if (s_vib_blank) {
             last_us = esp_timer_get_time();
             tap_suppress_until_us = last_us + 450000LL;
             still_frames = 0;
             motion_hits = 0;
+            portENTER_CRITICAL(&s_imu_lock);
+            s_data.shaking = (last_us < shake_hold_until_us);
+            portEXIT_CRITICAL(&s_imu_lock);
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -265,12 +268,21 @@ static void imu_worker_task(void *arg)
             float sgz = raw_gz;
 
             if (cal_active) {
-                sum_ax += sx;
-                sum_ay += sy;
-                sum_gx += sgx;
-                sum_gy += sgy;
-                sum_gz += sgz;
-                cal_cnt++;
+                float raw_g = sqrtf(sx * sx + sy * sy + sz * sz);
+                bool cal_still = (fabsf(raw_g - 1.0f) < 0.08f) && (sz > 0.85f) &&
+                                 (fabsf(sgx) < 12.0f) && (fabsf(sgy) < 12.0f) && (fabsf(sgz) < 12.0f);
+                if (!cal_still) {
+                    /* Reset accumulation if device moved/tilted during calibration */
+                    cal_cnt = 0;
+                    sum_ax = sum_ay = sum_gx = sum_gy = sum_gz = 0.0f;
+                } else {
+                    sum_ax += sx;
+                    sum_ay += sy;
+                    sum_gx += sgx;
+                    sum_gy += sgy;
+                    sum_gz += sgz;
+                    cal_cnt++;
+                }
                 if (cal_cnt >= IMU_CAL_SAMPLES) {
                     imu_cal_blob_t nb = {
                         .magic  = IMU_CAL_MAGIC,
@@ -280,17 +292,25 @@ static void imu_worker_task(void *arg)
                         .gyr_by = sum_gy / (float)IMU_CAL_SAMPLES,
                         .gyr_bz = sum_gz / (float)IMU_CAL_SAMPLES,
                     };
-                    s_cal = nb;
-                    imu_cal_save_nvs(&s_cal);
-                    pitch = 0.0f;
-                    roll = 0.0f;
-                    filt_ax = 0.0f;
-                    filt_ay = 0.0f;
+                    if (fabsf(nb.acc_bx) < 0.25f && fabsf(nb.acc_by) < 0.25f) {
+                        s_cal = nb;
+                        imu_cal_save_nvs(&s_cal);
+                        pitch = 0.0f;
+                        roll = 0.0f;
+                        filt_ax = 0.0f;
+                        filt_ay = 0.0f;
+                        portENTER_CRITICAL(&s_imu_lock);
+                        s_data.calibrating = false;
+                        s_data.calibrated = true;
+                        portEXIT_CRITICAL(&s_imu_lock);
+                    } else {
+                        ESP_LOGW(TAG, "IMU calibration rejected (tilt too large: bx=%.3f by=%.3f)",
+                                 nb.acc_bx, nb.acc_by);
+                        portENTER_CRITICAL(&s_imu_lock);
+                        s_data.calibrating = false;
+                        portEXIT_CRITICAL(&s_imu_lock);
+                    }
                     cal_active = false;
-                    portENTER_CRITICAL(&s_imu_lock);
-                    s_data.calibrating = false;
-                    s_data.calibrated = true;
-                    portEXIT_CRITICAL(&s_imu_lock);
                 }
             }
 
@@ -402,7 +422,11 @@ static void imu_worker_task(void *arg)
             s_data.pitch = pitch;
             s_data.roll  = roll;
             s_data.g_norm = g_norm;
-            s_data.face_down = (filt_az < -0.65f);
+            if (s_data.face_down) {
+                if (filt_az > -0.55f) s_data.face_down = false;
+            } else {
+                if (filt_az < -0.70f) s_data.face_down = true;
+            }
             s_data.shaking = (now < shake_hold_until_us);
             s_data.stationary = (still_frames > 25);
             s_data.sample_count++;

@@ -3,6 +3,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_log.h"
 #include "esp_psram.h"
 #include "esp_heap_caps.h"
@@ -24,6 +25,7 @@
 #include "bsp_touch.h"
 #include "bsp_wifi_time.h"
 #include "app_ui.h"
+#include "app_ui_aura.h"
 
 static const char *TAG = "tactorb_main";
 
@@ -60,9 +62,11 @@ static void enter_low_bat_deep_sleep(uint32_t wake_sec, const char *reason)
 {
     ESP_LOGW(TAG, "Low-battery deep sleep (%lus): %s", (unsigned long)wake_sec, reason);
     if (bsp_display_get_lv_disp() != NULL) {
-        bsp_display_set_brightness(0);
+        bsp_display_sleep();
     }
     bsp_power_set_led(false);
+    rtc_gpio_pullup_en(BSP_BOOT_BTN_PIN);
+    rtc_gpio_pulldown_dis(BSP_BOOT_BTN_PIN);
     esp_sleep_enable_timer_wakeup((uint64_t)wake_sec * 1000000ULL);
     esp_sleep_enable_ext0_wakeup(BSP_BOOT_BTN_PIN, 0);
     vTaskDelay(pdMS_TO_TICKS(60));
@@ -172,6 +176,10 @@ static void low_battery_boot_guard(bsp_battery_info_t *bat, bool *mag_chg)
                 if (boot_hold_ms >= 2500) {
                     ESP_LOGW(TAG, "BOOT held 2.5s in pre-charge guard -> reboot");
                     if (bsp_display_get_lv_disp()) bsp_display_set_brightness(0);
+                    while (bsp_power_boot_is_pressed()) {
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(40));
                     esp_restart();
                 }
             } else {
@@ -287,6 +295,15 @@ static void boot_welcome_task(void *arg)
     vTaskDelete(NULL);
 }
 
+static void wifi_init_task(void *arg)
+{
+    (void)arg;
+    if (bsp_wifi_time_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Deferred Wi-Fi/SNTP init failed; running offline");
+    }
+    vTaskDelete(NULL);
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "=======================================================");
@@ -382,15 +399,18 @@ void app_main(void)
     ESP_LOGI(TAG, "TactOrb 1.43C ready! BOOT 1x = home / AI (on awake home), 2x = switch NFC card, hold 2.5s = reboot.");
 
     /* Core 0 physical BOOT button supervisor (20ms poll):
-     * - Single short press (<2.5s, no 2nd press within 340ms): return to HOME / wake AOD
-     * - Double click (2 short presses within 340ms): blind-op NFC CARD 1 <-> CARD 2
+     * - Single short press (<=600ms, no 2nd press within 260ms; instant in AOD/Aura): HOME / AI
+     * - Double click (2 short presses within 260ms): blind-op NFC CARD 1 <-> CARD 2
      *   (Card 1 = 1 CLICK, Card 2 = DOUBLE CLICK) + open Wallet if awake
-     * - Long press >= 2.5s anywhere: hardware failsafe reboot */
+     * - Long press >= 2.5s anywhere: hardware failsafe reboot (waits for release) */
     bool prev_pressed = false;
     uint32_t hold_ms = 0;
     uint8_t click_cnt = 0;
     uint32_t click_wait_ms = 0;
     bool nfc_pending = false;
+    bool nfc_haptic_pending = false;
+    TickType_t nfc_haptic_due_tick = 0;
+    bsp_haptic_effect_t nfc_haptic_fx = HAP_IMPACT;
     bool wifi_started = false;
     bsp_nfc_mode_t nfc_target = BSP_NFC_MODE_CARD1;
     uint32_t nfc_req_seq = 0;
@@ -399,12 +419,16 @@ void app_main(void)
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(20));
 
-        /* Stagger Wi-Fi RF calibration/scan until after boot welcome audio+haptic finish */
+        /* Stagger Wi-Fi RF calibration/scan until after boot welcome audio+haptic finish
+         * (runs in its own one-shot task so the 20ms BOOT loop is never stalled) */
         if (!wifi_started && s_boot_welcome_done &&
             (xTaskGetTickCount() - s_boot_welcome_done_tick) >= pdMS_TO_TICKS(WIFI_DEFER_AFTER_WELCOME_MS)) {
             wifi_started = true;
-            if (bsp_wifi_time_init() != ESP_OK) {
-                ESP_LOGW(TAG, "Deferred Wi-Fi/SNTP init failed; running offline");
+            if (xTaskCreatePinnedToCore(wifi_init_task, "wifi_init",
+                                        4096, NULL, 4, NULL, 0) != pdPASS) {
+                if (bsp_wifi_time_init() != ESP_OK) {
+                    ESP_LOGW(TAG, "Deferred Wi-Fi/SNTP init failed; running offline");
+                }
             }
         }
 
@@ -418,45 +442,61 @@ void app_main(void)
                 bsp_display_set_brightness(0);
                 bsp_audio_set_monitor_enabled(false);
                 bsp_imu_set_polling(false);
-                /* Wait briefly for BOOT release so GPIO0=LOW doesn't stall ROM boot */
-                for (int w = 0; w < 50 && bsp_power_boot_is_pressed(); w++) {
+                /* Wait until BOOT is released so GPIO0=LOW never enters ROM download mode */
+                while (bsp_power_boot_is_pressed()) {
                     vTaskDelay(pdMS_TO_TICKS(20));
                 }
                 vTaskDelay(pdMS_TO_TICKS(40));
                 esp_restart();
             }
         } else {
-            if (prev_pressed && hold_ms >= 20 && hold_ms < 2500) {
-                click_cnt++;
-                click_wait_ms = 0;
-                if (click_cnt >= 2) {
-                    click_cnt = 0;
-                    bsp_nfc_status_t nfc = {0};
-                    bsp_nfc_get_status(&nfc);
-                    bsp_nfc_mode_t next = (nfc.mode == BSP_NFC_MODE_CARD1)
-                                          ? BSP_NFC_MODE_CARD2 : BSP_NFC_MODE_CARD1;
-                    if (!nfc_pending && bsp_nfc_set_mode(next) == ESP_OK) {
+            if (prev_pressed) {
+                if (hold_ms >= 20 && hold_ms <= 600) {
+                    click_cnt++;
+                    click_wait_ms = 0;
+                    if (click_cnt == 1 && (app_ui_is_ambient() || app_ui_aura_is_active())) {
+                        /* Instant single-click response in AOD or active Aura (no 260ms lag) */
+                        click_cnt = 0;
+                        app_ui_request_home();
+                        ESP_LOGI(TAG, "BOOT single-click (instant AOD/Aura) -> home");
+                    } else if (click_cnt >= 2) {
+                        click_cnt = 0;
+                        bsp_nfc_status_t nfc = {0};
                         bsp_nfc_get_status(&nfc);
-                        nfc_target = next;
-                        nfc_req_seq = nfc.req_seq;
-                        nfc_start = xTaskGetTickCount();
-                        nfc_pending = true;
-                        ESP_LOGI(TAG, "BOOT double-click -> NFC switch requested (mode=%d seq=%lu)",
-                                 (int)next, (unsigned long)nfc_req_seq);
-                    } else {
-                        bsp_haptic_play_async(HAP_ERROR);
+                        bsp_nfc_mode_t next = (nfc.mode == BSP_NFC_MODE_CARD1)
+                                              ? BSP_NFC_MODE_CARD2 : BSP_NFC_MODE_CARD1;
+                        if (!nfc_pending && bsp_nfc_set_mode(next) == ESP_OK) {
+                            bsp_nfc_get_status(&nfc);
+                            nfc_target = next;
+                            nfc_req_seq = nfc.req_seq;
+                            nfc_start = xTaskGetTickCount();
+                            nfc_pending = true;
+                            ESP_LOGI(TAG, "BOOT double-click -> NFC switch requested (mode=%d seq=%lu)",
+                                     (int)next, (unsigned long)nfc_req_seq);
+                        } else {
+                            bsp_haptic_play_async(HAP_ERROR);
+                        }
                     }
+                } else if (hold_ms > 600) {
+                    /* Aborted long-press (600ms..2500ms): cancel any pending click sequence */
+                    click_cnt = 0;
+                    click_wait_ms = 0;
                 }
             }
             hold_ms = 0;
             if (click_cnt == 1) {
                 click_wait_ms += 20;
-                if (click_wait_ms >= 340) {
+                if (click_wait_ms >= 260) {
                     click_cnt = 0;
                     app_ui_request_home();
                     ESP_LOGI(TAG, "BOOT single-click -> home");
                 }
             }
+        }
+        if (nfc_haptic_pending &&
+            (int32_t)(xTaskGetTickCount() - nfc_haptic_due_tick) >= 0) {
+            nfc_haptic_pending = false;
+            bsp_haptic_play_async(nfc_haptic_fx);
         }
         if (nfc_pending) {
             bsp_nfc_status_t status = {0};
@@ -465,12 +505,13 @@ void app_main(void)
                 nfc_pending = false;
                 if (status.mode == nfc_target && status.state == BSP_NFC_STATE_PASSIVE) {
                     app_ui_request_wallet();
-                    /* Brief 45ms settle after mechanical BOOT button release so the haptic
+                    /* Non-blocking 45ms settle after mechanical BOOT button release so the haptic
                      * cue is never masked by fingertip switch rebound:
                      * Card 1 = 1 firm THUMP; Card 2 = 2 clearly spaced (115ms) full CLICKs. */
-                    vTaskDelay(pdMS_TO_TICKS(45));
-                    bsp_haptic_play_async(nfc_target == BSP_NFC_MODE_CARD1
-                                          ? HAP_IMPACT : BSP_HAPTIC_DOUBLE);
+                    nfc_haptic_fx = (nfc_target == BSP_NFC_MODE_CARD1)
+                                    ? HAP_IMPACT : BSP_HAPTIC_DOUBLE;
+                    nfc_haptic_due_tick = xTaskGetTickCount() + pdMS_TO_TICKS(45);
+                    nfc_haptic_pending = true;
                     ESP_LOGI(TAG, "BOOT NFC switch confirmed (mode=%d seq=%lu)",
                              (int)nfc_target, (unsigned long)status.done_seq);
                 } else {

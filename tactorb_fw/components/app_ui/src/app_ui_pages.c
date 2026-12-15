@@ -2900,7 +2900,7 @@ static void ai_anim_step(void)
         float blink_mul = 1.0f;
         if (st.state != BSP_AI_STATE_THINKING &&
             st.emotion != BSP_AI_EMO_HAPPY && st.emotion != BSP_AI_EMO_LOVING) {
-            if (now >= s_ai_next_blink_ms) {
+            if ((int32_t)(now - s_ai_next_blink_ms) >= 0) {
                 s_ai_blink_t0_ms = now;
                 s_ai_next_blink_ms = now + 2900U + ((now * 37U) % 1800U);
             }
@@ -3737,6 +3737,13 @@ static void toy_clicked(lv_event_t *e)
 {
     const char *kind = lv_event_get_user_data(e);
     if (strcmp(kind, "木鱼") == 0) {
+        /* Reserve left edge for right-swipe back without accidental knock */
+        lv_indev_t *indev = lv_indev_get_act();
+        if (indev) {
+            lv_point_t p;
+            lv_indev_get_point(indev, &p);
+            if (p.x < 96) return;
+        }
         woodfish_do_knock();
     } else {
         app_ui_pages_pet_stroke();
@@ -3852,6 +3859,10 @@ static void fidget_phys_timer_cb(lv_timer_t *t)
         if (fabsf(err) > 0.25f) {
             s_dial_angle += err * 0.28f;
             fidget_dial_render();
+        } else {
+            /* Settled in magnetic detent: pause 60Hz physics timer until next spin */
+            s_dial_angle = target;
+            if (s_dial_timer) lv_timer_pause(s_dial_timer);
         }
     }
 }
@@ -3899,6 +3910,7 @@ static void on_fidget_touch(lv_event_t *e)
         fidget_dial_render();
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         s_dial_dragging = false;
+        if (s_dial_timer) lv_timer_resume(s_dial_timer);
     }
 }
 
@@ -3932,6 +3944,7 @@ void app_ui_pages_ratchet_spin(int mode, int dir)
     if (s_dial_pip) {
         s_dial_dragging = false;
         s_dial_vel = (dir < 0) ? -540.0f : 540.0f;
+        if (s_dial_timer) lv_timer_resume(s_dial_timer);
         fidget_dial_render();
     }
 }
@@ -4798,14 +4811,10 @@ static void aod_colon_breathe_cb(void *var, int32_t v)
     face_ctx_t *ctx = &s_home_ctx;
     if (!s_home_is_ambient || !ctx->dot1 || !ctx->dot2) return;
     int lv = LV_CLAMP(0, (int)v, 255);
-    /* Smooth organic breathing glow: soft warm ember (24) -> luminous full core (255)
-     * plus a subtle concentric halo bloom around both colon dots on pure black OLED. */
-    lv_opa_t core_opa = (lv_opa_t)(24 + (lv * 231) / 255);
-    lv_opa_t halo_opa = (lv_opa_t)((lv * 145) / 255);
+    /* Pure bg_opa breathing on black OLED (zero software shadow blur overhead in AOD) */
+    lv_opa_t core_opa = (lv_opa_t)(28 + (lv * 227) / 255);
     lv_obj_set_style_bg_opa(ctx->dot1, core_opa, 0);
     lv_obj_set_style_bg_opa(ctx->dot2, core_opa, 0);
-    lv_obj_set_style_shadow_opa(ctx->dot1, halo_opa, 0);
-    lv_obj_set_style_shadow_opa(ctx->dot2, halo_opa, 0);
 }
 
 void app_ui_pages_set_ambient(bool ambient)
@@ -4813,7 +4822,6 @@ void app_ui_pages_set_ambient(bool ambient)
     s_home_is_ambient = ambient;
     tick_home_focus_pill();
     face_ctx_t *ctx = &s_home_ctx;
-    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
     lv_opa_t digit_opa = ambient ? LV_OPA_80 : LV_OPA_COVER;
     if (ctx->hour_lbl) lv_obj_set_style_text_opa(ctx->hour_lbl, digit_opa, 0);
     if (ctx->min_lbl)  lv_obj_set_style_text_opa(ctx->min_lbl,  digit_opa, 0);
@@ -4822,17 +4830,11 @@ void app_ui_pages_set_ambient(bool ambient)
 
     if (ctx->dot1 && ctx->dot2) {
         lv_anim_del(ctx->dot1, aod_colon_breathe_cb);
+        lv_obj_set_style_shadow_width(ctx->dot1, 0, 0);
+        lv_obj_set_style_shadow_width(ctx->dot2, 0, 0);
+        lv_obj_set_style_shadow_opa(ctx->dot1, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_shadow_opa(ctx->dot2, LV_OPA_TRANSP, 0);
         if (ambient) {
-            lv_obj_set_style_shadow_color(ctx->dot1, th->accent, 0);
-            lv_obj_set_style_shadow_color(ctx->dot2, th->accent, 0);
-            lv_obj_set_style_shadow_width(ctx->dot1, 16, 0);
-            lv_obj_set_style_shadow_width(ctx->dot2, 16, 0);
-            lv_obj_set_style_shadow_spread(ctx->dot1, 2, 0);
-            lv_obj_set_style_shadow_spread(ctx->dot2, 2, 0);
-            lv_obj_set_style_shadow_ofs_x(ctx->dot1, 0, 0);
-            lv_obj_set_style_shadow_ofs_y(ctx->dot1, 0, 0);
-            lv_obj_set_style_shadow_ofs_x(ctx->dot2, 0, 0);
-            lv_obj_set_style_shadow_ofs_y(ctx->dot2, 0, 0);
             aod_colon_breathe_cb(ctx->dot1, 255);
 
             lv_anim_t a;
@@ -4850,10 +4852,6 @@ void app_ui_pages_set_ambient(bool ambient)
         } else {
             lv_obj_set_style_bg_opa(ctx->dot1, LV_OPA_COVER, 0);
             lv_obj_set_style_bg_opa(ctx->dot2, LV_OPA_COVER, 0);
-            lv_obj_set_style_shadow_width(ctx->dot1, 0, 0);
-            lv_obj_set_style_shadow_width(ctx->dot2, 0, 0);
-            lv_obj_set_style_shadow_opa(ctx->dot1, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_shadow_opa(ctx->dot2, LV_OPA_TRANSP, 0);
         }
     }
 
@@ -5004,4 +5002,7 @@ void app_ui_pages_cleanup(void)
     s_home_focus_pill = NULL;
     s_home_focus_dot = NULL;
     s_home_focus_lbl = NULL;
+    s_home_aod_focus_arc = NULL;
+    s_home_aod_focus_lbl = NULL;
+    s_home_is_ambient = false;
 }

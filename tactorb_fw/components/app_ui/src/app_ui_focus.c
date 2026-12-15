@@ -22,6 +22,7 @@
 #include "bsp_audio.h"
 #include "bsp_haptic.h"
 
+#include "freertos/FreeRTOS.h"
 #include "esp_timer.h"
 #include <math.h>
 #include <stdio.h>
@@ -151,6 +152,7 @@ typedef struct {
     float vel;
     lv_obj_t *hit;
     lv_obj_t *slots[WHEEL_SLOTS];
+    int8_t slot_tier[WHEEL_SLOTS];
 } focus_wheel_t;
 
 static focus_wheel_t s_wheels[2] = {
@@ -166,6 +168,7 @@ static bool s_transitioning = false;
 static bool s_running = false;
 static bool s_done = false;
 static bool s_resting = false;
+static portMUX_TYPE s_focus_lock = portMUX_INITIALIZER_UNLOCKED;
 static int s_round = 1;
 static int s_remain = 1500;
 static int s_total = 1500;
@@ -297,7 +300,7 @@ static lv_obj_t *make_mask_btn(lv_obj_t *parent, const lv_img_dsc_t *dsc,
     lv_obj_set_style_img_recolor(img, lv_color_hex(bg_hex), 0);
     lv_obj_set_style_img_recolor(img, lv_color_hex(press_hex), LV_STATE_PRESSED);
     lv_obj_set_style_img_recolor_opa(img, LV_OPA_COVER, 0);
-    lv_obj_add_flag(img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_clear_flag(img, LV_OBJ_FLAG_SCROLLABLE);
     if (cb) lv_obj_add_event_cb(img, cb, LV_EVENT_CLICKED, user_data);
     return img;
@@ -334,18 +337,22 @@ static void wheel_render(focus_wheel_t *w)
         const lv_font_t *font;
         lv_color_t col;
         int lh;
+        int8_t tier;
         if (aoff < 0.45f) {
             font = UI_FONT_TIME;   /* 48px centered hero numeral */
             col = c_num;
             lh = 52;
+            tier = 0;
         } else if (aoff < 1.45f) {
             font = UI_FONT_TITLE;  /* 32px adjacent */
             col = c_adj;
             lh = 36;
+            tier = 1;
         } else {
             font = UI_FONT_AUX;    /* 20px far edge */
             col = c_far;
             lh = 24;
+            tier = 2;
         }
 
         char buf[8];
@@ -353,8 +360,11 @@ static void wheel_render(focus_wheel_t *w)
         if (strcmp(lv_label_get_text(lbl), buf) != 0) {
             lv_label_set_text(lbl, buf);
         }
-        lv_obj_set_style_text_font(lbl, font, 0);
-        lv_obj_set_style_text_color(lbl, col, 0);
+        if (w->slot_tier[i] != tier) {
+            w->slot_tier[i] = tier;
+            lv_obj_set_style_text_font(lbl, font, 0);
+            lv_obj_set_style_text_color(lbl, col, 0);
+        }
         lv_obj_set_pos(lbl, 90, (lv_coord_t)lroundf((float)WHEEL_CY_LOCAL + dy) - lh / 2);
     }
 }
@@ -692,6 +702,7 @@ static void start_phase(bool rest_phase)
     s_wheels[1].pos = (float)s_wheels[1].val;
     if (s_phys_timer) lv_timer_pause(s_phys_timer);
 
+    portENTER_CRITICAL(&s_focus_lock);
     if (!rest_phase && s_resting) {
         s_round++;
     }
@@ -703,6 +714,7 @@ static void start_phase(bool rest_phase)
     s_view = FVIEW_RUNNING;
     s_done = false;
     s_running = true;
+    portEXIT_CRITICAL(&s_focus_lock);
     bsp_haptic_play_async(HAP_CONFIRM);
     build_view();
 }
@@ -731,10 +743,13 @@ static void on_stop_clicked(lv_event_t *e)
 {
     (void)e;
     focus_alarm_stop(true);
+    portENTER_CRITICAL(&s_focus_lock);
     s_just_finished = false;
     s_running = false;
     s_done = false;
+    s_resting = false;
     s_view = FVIEW_HOME;
+    portEXIT_CRITICAL(&s_focus_lock);
     bsp_haptic_play_async(HAP_TAP);
     build_view();
 }
@@ -746,9 +761,11 @@ static bool pause_before_deadline(void)
         app_ui_focus_tick();
         return false;
     }
+    portENTER_CRITICAL(&s_focus_lock);
     s_paused_left_us = left;
     s_remain = (int)((left + 999999LL) / 1000000LL);
     s_running = false;
+    portEXIT_CRITICAL(&s_focus_lock);
     return true;
 }
 
@@ -805,6 +822,7 @@ static void clear_widget_refs(void)
         s_wheels[k].hit = NULL;
         for (int i = 0; i < WHEEL_SLOTS; i++) {
             s_wheels[k].slots[i] = NULL;
+            s_wheels[k].slot_tier[i] = -1;
         }
     }
 }
@@ -882,6 +900,7 @@ static void build_view(void)
         lv_obj_set_style_border_width(s_card_rest, 0, 0);
         lv_obj_set_style_shadow_width(s_card_rest, 0, 0);
         lv_obj_set_style_pad_all(s_card_rest, 0, 0);
+        lv_obj_add_flag(s_card_rest, LV_OBJ_FLAG_EVENT_BUBBLE);
         lv_obj_add_event_cb(s_card_rest, on_home_container_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)1);
 
         lv_obj_t *rlbl = lv_label_create(s_card_rest);
@@ -1108,6 +1127,7 @@ static void build_view(void)
             lv_obj_set_style_bg_opa(end_btn, LV_OPA_COVER, 0);
             lv_obj_set_style_border_width(end_btn, 0, 0);
             lv_obj_set_style_shadow_width(end_btn, 0, 0);
+            lv_obj_add_flag(end_btn, LV_OBJ_FLAG_EVENT_BUBBLE);
             lv_obj_add_event_cb(end_btn, on_stop_clicked, LV_EVENT_CLICKED, NULL);
 
             lv_obj_t *el = lv_label_create(end_btn);
@@ -1178,7 +1198,7 @@ static void build_view(void)
             lv_obj_set_style_border_opa(s_blob, s_alarm_active ? LV_OPA_50 : LV_OPA_20, 0);
             lv_obj_set_style_shadow_width(s_blob, 0, 0);
             lv_obj_set_style_pad_all(s_blob, 0, 0);
-            lv_obj_add_flag(s_blob, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_flag(s_blob, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
             lv_obj_clear_flag(s_blob, LV_OBJ_FLAG_SCROLLABLE);
             lv_obj_add_event_cb(s_blob, on_done_card_clicked, LV_EVENT_CLICKED, NULL);
 
@@ -1266,8 +1286,8 @@ void app_ui_focus_build(lv_obj_t *parent)
 
 void app_ui_focus_cleanup(void)
 {
-    if (s_done && s_alarm_active) {
-        /* Swiping away from the Done screen intentionally dismisses the ringing alarm */
+    if (s_root && s_done && s_alarm_active) {
+        /* Swiping away from the displayed Done screen intentionally dismisses the ringing alarm */
         focus_alarm_stop(true);
     }
     clear_widget_refs();
@@ -1360,7 +1380,6 @@ void app_ui_focus_toggle_from_flip(void)
     if (s_view != FVIEW_RUNNING) {
         s_round = 1;
         start_phase(false);
-        bsp_haptic_play_async(HAP_IMPACT);
         return;
     }
     if (s_done) {
@@ -1385,10 +1404,12 @@ void app_ui_focus_tick(void)
         if (left_us < 0) left_us = 0;
         s_remain = (int)((left_us + 999999LL) / 1000000LL);
         if (s_remain == 0) {
+            portENTER_CRITICAL(&s_focus_lock);
             s_running = false;
             s_done = true;
             s_paused_left_us = 0;
             s_just_finished = true;
+            portEXIT_CRITICAL(&s_focus_lock);
             focus_alarm_start();
         }
     }
@@ -1421,11 +1442,16 @@ void app_ui_focus_tick(void)
 
 bool app_ui_focus_get_live(int *out_remain_sec, bool *out_resting, bool *out_paused)
 {
-    bool active = s_running || (s_view == FVIEW_RUNNING && !s_done && s_remain > 0);
+    portENTER_CRITICAL(&s_focus_lock);
+    bool running = s_running;
+    bool active = running || (s_view == FVIEW_RUNNING && !s_done && s_remain > 0);
+    int rem = s_remain;
+    bool resting = s_resting;
+    portEXIT_CRITICAL(&s_focus_lock);
     if (!active) return false;
-    if (out_remain_sec) *out_remain_sec = s_remain;
-    if (out_resting) *out_resting = s_resting;
-    if (out_paused) *out_paused = !s_running;
+    if (out_remain_sec) *out_remain_sec = rem;
+    if (out_resting) *out_resting = resting;
+    if (out_paused) *out_paused = !running;
     return true;
 }
 

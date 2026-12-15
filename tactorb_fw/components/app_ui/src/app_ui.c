@@ -79,6 +79,7 @@ static bool s_animating = false;
 
 /* Navigation stack: stack[0] is always HOME; top is current page. */
 static app_ui_page_t s_nav_stack[NAV_STACK_DEPTH];
+static char s_nav_params[NAV_STACK_DEPTH][32] = {{0}};
 static int s_nav_depth = 0;
 static char s_stub_param[32] = {0};
 
@@ -287,6 +288,7 @@ static lv_obj_t *s_expand_ring = NULL;
 
 static void expand_anim_clear(void)
 {
+    bool had_expand = (s_expand_img != NULL || s_expand_ring != NULL);
     if (s_expand_img) {
         lv_anim_del(s_expand_img, NULL);
         lv_obj_del(s_expand_img);
@@ -295,6 +297,9 @@ static void expand_anim_clear(void)
     if (s_expand_ring) {
         lv_obj_del(s_expand_ring);
         s_expand_ring = NULL;
+    }
+    if (had_expand && s_page == APP_UI_PAGE_HOME) {
+        home_set_visible(true);
     }
 }
 
@@ -344,6 +349,7 @@ static void hold_ring_clear(void)
 static void hold_ring_update(uint32_t dt_ms)
 {
     if (!s_scr || !s_home_cont) return;
+    expand_anim_clear();
     if (!s_hold_snap_img) {
         uint32_t need = lv_snapshot_buf_size_needed(s_home_cont, LV_IMG_CF_TRUE_COLOR);
         if (need > 0 && (!s_snap_buf || s_snap_buf_sz < need)) {
@@ -409,6 +415,9 @@ static void hold_ring_update(uint32_t dt_ms)
 void app_ui_set_dark(bool dark)
 {
     if (s_dark == dark) return;
+    wake_from_ambient(false);
+    expand_anim_clear();
+    hold_ring_clear();
     s_dark = dark;
     if (s_scr) {
         lv_obj_set_style_bg_color(s_scr, app_ui_theme_get(s_dark)->bg, 0);
@@ -422,6 +431,9 @@ void app_ui_set_dark(bool dark)
         lv_obj_del(s_page_cont);
         s_page_cont = NULL;
     }
+    s_animating = false;
+    s_nav_animating = false;
+    s_nav_commit_pending = false;
     build_home_container();
     if (cur != APP_UI_PAGE_HOME) {
         home_set_visible(cur == APP_UI_PAGE_AI || cur == APP_UI_PAGE_WALLET);
@@ -434,6 +446,7 @@ void app_ui_set_dark(bool dark)
 
 bool app_ui_is_dark(void) { return s_dark; }
 app_ui_page_t app_ui_get_page(void) { return s_page; }
+bool app_ui_is_ambient(void) { return s_ambient; }
 void app_ui_request_home(void) { s_home_requested = true; }
 void app_ui_request_wallet(void) { s_wallet_requested = true; }
 
@@ -596,6 +609,10 @@ static void ai_overlay_sync_pill(void)
         s_ai_enter_pending = false;
         bsp_ai_enter();
     }
+    /* Wait until AURA_WAKE refraction finishes completely so the floating pill never jitters */
+    if (app_ui_aura_get_state() == AURA_WAKE) {
+        return;
+    }
 
     bsp_ai_status_t st = {0};
     bsp_ai_get_status(&st);
@@ -697,10 +714,12 @@ static void router_go_ex(app_ui_page_t page, const char *param, lv_dir_t from, b
     }
 
     wake_from_ambient(false);
+    expand_anim_clear();
 
     if (page == APP_UI_PAGE_HOME) {
         s_nav_depth = 1;
         s_nav_stack[0] = APP_UI_PAGE_HOME;
+        s_nav_params[0][0] = '\0';
         subpage_leave();
         s_page = APP_UI_PAGE_HOME;
         s_stub_param[0] = '\0';
@@ -723,10 +742,14 @@ static void router_go_ex(app_ui_page_t page, const char *param, lv_dir_t from, b
     if (preserve_ai) {
         /* Keep navigation stack shallow (HOME -> target) so manual back always returns HOME cleanly */
         s_nav_stack[0] = APP_UI_PAGE_HOME;
+        s_nav_params[0][0] = '\0';
         s_nav_stack[1] = page;
+        snprintf(s_nav_params[1], sizeof(s_nav_params[1]), "%s", s_stub_param);
         s_nav_depth = 2;
     } else if (push && s_nav_depth < NAV_STACK_DEPTH) {
-        s_nav_stack[s_nav_depth++] = page;
+        s_nav_stack[s_nav_depth] = page;
+        snprintf(s_nav_params[s_nav_depth], sizeof(s_nav_params[s_nav_depth]), "%s", s_stub_param);
+        s_nav_depth++;
     }
 
     if (page == APP_UI_PAGE_AI) from = LV_DIR_NONE;          /* Siri rim halo + iris bloom */
@@ -772,6 +795,7 @@ static void router_pop_now_ex(bool skip_enter, bool preserve_ai)
     }
     s_nav_depth--;
     app_ui_page_t prev = s_nav_stack[s_nav_depth - 1];
+    snprintf(s_stub_param, sizeof(s_stub_param), "%s", s_nav_params[s_nav_depth - 1]);
     const char *param = (prev == APP_UI_PAGE_STUB) ? s_stub_param : NULL;
     subpage_leave();
     home_set_visible(prev == APP_UI_PAGE_AI || prev == APP_UI_PAGE_WALLET);
@@ -792,6 +816,14 @@ static void router_pop_now_ex(bool skip_enter, bool preserve_ai)
 static void router_pop_now(bool skip_enter)
 {
     router_pop_now_ex(skip_enter, false);
+}
+
+static void snap_back_y_ready_cb(lv_anim_t *a)
+{
+    (void)a;
+    if (s_page == APP_UI_PAGE_QUICK && s_home_cont) {
+        home_set_visible(false);
+    }
 }
 
 static void overlay_close_ready_cb(lv_anim_t *a)
@@ -1109,6 +1141,8 @@ static void gesture_cb(lv_event_t *e)
                 int shift = (primary * 42) / 100;
                 if (shift > 64) shift = 64;
                 if (shift < -64) shift = -64;
+                lv_anim_del(s_home_cont, anim_set_x_cb);
+                lv_anim_del(s_home_cont, anim_set_y_cb);
                 lv_obj_set_pos(s_home_cont,
                                s_g_home_axis == 1 ? (lv_coord_t)shift : 0,
                                s_g_home_axis == 2 ? (lv_coord_t)shift : 0);
@@ -1187,6 +1221,7 @@ static void gesture_cb(lv_event_t *e)
             s_g_sy >= 312 && !s_g_quick_arc_used && !app_ui_pages_quick_arc_active() &&
             dy < -14 && ady * 10 > adx * 14) {
             home_set_visible(true);
+            lv_anim_del(s_page_cont, anim_set_y_cb);
             int lift = dy < -280 ? -280 : dy;
             lv_obj_set_y(s_page_cont, (lv_coord_t)lift);
             return;
@@ -1194,6 +1229,7 @@ static void gesture_cb(lv_event_t *e)
         if (s_page == APP_UI_PAGE_AI &&
             s_page_cont && dy > 16 && ady * 10 > adx * 14) {
             if (s_nav_depth <= 2) home_set_visible(true);
+            lv_anim_del(s_page_cont, anim_set_y_cb);
             int drop = dy > 260 ? 260 : dy;
             lv_obj_set_y(s_page_cont, (lv_coord_t)drop);
         }
@@ -1210,6 +1246,11 @@ static void gesture_cb(lv_event_t *e)
             int8_t dir = s_g_back_dir;
             s_g_back_locked = false;
             settle_back_anim(dir, false);
+        } else if ((s_page == APP_UI_PAGE_QUICK || s_page == APP_UI_PAGE_AI) &&
+                   s_page_cont && lv_obj_get_y(s_page_cont) != 0) {
+            lv_anim_del(s_page_cont, anim_set_y_cb);
+            anim_start_prop(s_page_cont, anim_set_y_cb, lv_obj_get_y(s_page_cont), 0, 150,
+                            lv_anim_path_ease_out, snap_back_y_ready_cb);
         }
         return;
     }
@@ -1264,6 +1305,8 @@ static void gesture_cb(lv_event_t *e)
         } else {
             /* Spring HOME smoothly back to center */
             if (s_home_cont) {
+                lv_anim_del(s_home_cont, anim_set_x_cb);
+                lv_anim_del(s_home_cont, anim_set_y_cb);
                 anim_start_prop(s_home_cont, anim_set_x_cb, lv_obj_get_x(s_home_cont), 0, 160, lv_anim_path_ease_out, NULL);
                 anim_start_prop(s_home_cont, anim_set_y_cb, lv_obj_get_y(s_home_cont), 0, 160, lv_anim_path_ease_out, NULL);
             }
@@ -1272,12 +1315,12 @@ static void gesture_cb(lv_event_t *e)
     }
 
     /* Modal overlay tap on dark scrim above sheet -> close; EDIT tap -> apply immediately */
-    if (!s_g_dragged && dist < TAP_MAX_DIST_PX && dt < TAP_MAX_MS) {
-        if (s_page == APP_UI_PAGE_EDIT) {
+    if (!s_g_dragged && dist < TAP_MAX_DIST_PX) {
+        if (s_page == APP_UI_PAGE_EDIT && dt < 500U) {
             app_ui_pages_edit_apply();
             return;
         }
-        if (s_g_on_blank && s_page == APP_UI_PAGE_AI) {
+        if (dt < TAP_MAX_MS && s_g_on_blank && s_page == APP_UI_PAGE_AI) {
             close_overlay_anim();
         }
         return;
@@ -1293,8 +1336,9 @@ static void gesture_cb(lv_event_t *e)
                 return;
             }
             if (s_page_cont && lv_obj_get_y(s_page_cont) != 0) {
+                lv_anim_del(s_page_cont, anim_set_y_cb);
                 anim_start_prop(s_page_cont, anim_set_y_cb, lv_obj_get_y(s_page_cont), 0, 150,
-                                lv_anim_path_ease_out, NULL);
+                                lv_anim_path_ease_out, snap_back_y_ready_cb);
             }
         }
         if (s_page == APP_UI_PAGE_LAUNCHER && dy >= 60 && ady * 10 > adx * 14) {
@@ -1325,7 +1369,9 @@ static void gesture_cb(lv_event_t *e)
             return;
         }
         if (s_page_cont && lv_obj_get_y(s_page_cont) != 0) {
-            anim_start_prop(s_page_cont, anim_set_y_cb, lv_obj_get_y(s_page_cont), 0, 160, lv_anim_path_ease_out, NULL);
+            lv_anim_del(s_page_cont, anim_set_y_cb);
+            anim_start_prop(s_page_cont, anim_set_y_cb, lv_obj_get_y(s_page_cont), 0, 160,
+                            lv_anim_path_ease_out, snap_back_y_ready_cb);
         }
     }
 }
@@ -1437,7 +1483,7 @@ static void poll_hardware_events(void)
             if (io.mag_charging) {
                 s_mag_off_ticks = 0;
                 if (s_mag_on_ticks < 10) s_mag_on_ticks++;
-                if (s_mag_on_ticks >= 2 && !s_mag_docked) {
+                if (s_mag_on_ticks >= 2 && !s_mag_docked && !s_animating && !s_nav_animating) {
                     s_mag_docked = true;
                     wake_from_ambient(false);
                     /* Skip heavy LRA boost thump if already sitting on the dock at boot
@@ -1452,7 +1498,8 @@ static void poll_hardware_events(void)
                     bsp_wifi_time_get_status(&wt);
                     if (s_page != APP_UI_PAGE_AI && s_page != APP_UI_PAGE_WALLET &&
                         s_page != APP_UI_PAGE_DOCK && !s_ai_overlay_active &&
-                        !app_ui_aura_is_active() && wt.state != BSP_WIFI_STATE_PORTAL) {
+                        !app_ui_aura_is_active() && !app_ui_focus_is_alarming() &&
+                        wt.state != BSP_WIFI_STATE_PORTAL) {
                         router_go(APP_UI_PAGE_DOCK, NULL, LV_DIR_NONE, true);
                     }
                     ESP_LOGI(TAG, "P7 CHRG# low -> Magnetic Dock mode");
@@ -1462,7 +1509,12 @@ static void poll_hardware_events(void)
                 if (s_mag_off_ticks < 10) s_mag_off_ticks++;
                 if (s_mag_off_ticks >= 3 && s_mag_docked) {
                     s_mag_docked = false;
-                    ESP_LOGI(TAG, "P7 CHRG# released; charging stopped, physical dock state unknown");
+                    ESP_LOGI(TAG, "P7 CHRG# released -> exiting Magnetic Dock mode");
+                    if (s_page == APP_UI_PAGE_DOCK && !s_ai_overlay_active && !app_ui_aura_is_active()) {
+                        s_animating = false;
+                        s_nav_animating = false;
+                        router_go(APP_UI_PAGE_HOME, NULL, LV_DIR_NONE, false);
+                    }
                 }
             }
         }
@@ -1754,13 +1806,17 @@ static void tick_cb(lv_timer_t *t)
         ESP_LOGI(TAG, "Pomodoro running 20s idle -> settle into Home AOD progress ring");
     } else if (s_page != APP_UI_PAGE_HOME && s_page != APP_UI_PAGE_DIAG &&
                s_page != APP_UI_PAGE_DOCK && idle >= AUTO_HOME_IDLE_MS &&
-               !app_ui_focus_is_running() && !app_ui_focus_is_alarming() &&
+               !app_ui_focus_is_alarming() &&
                !app_ui_aura_is_active() &&
                !(s_page == APP_UI_PAGE_AI && bsp_ai_is_active())) {
         bsp_wifi_time_status_t wt = {0};
         bsp_wifi_time_get_status(&wt);
         if (wt.state != BSP_WIFI_STATE_PORTAL) {
             router_go(APP_UI_PAGE_HOME, NULL, LV_DIR_NONE, false);
+            if (app_ui_focus_is_running()) {
+                enter_ambient();
+                ESP_LOGI(TAG, "Sub-page 60s idle while Pomodoro running -> settle into Home AOD");
+            }
         }
     }
 

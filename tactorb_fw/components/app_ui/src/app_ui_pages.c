@@ -2106,7 +2106,12 @@ static void build_quick(lv_obj_t *parent)
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 }
 
-/* ================= LAUNCHER (Circular 4-Orb Radial Launcher) ================= */
+/* ================= LAUNCHER (MD3E 4-Quadrant Edge-Hugging Rounded Sectors) ================= */
+
+extern const lv_img_dsc_t launcher_mask_tl_dsc;
+extern const lv_img_dsc_t launcher_mask_tr_dsc;
+extern const lv_img_dsc_t launcher_mask_bl_dsc;
+extern const lv_img_dsc_t launcher_mask_br_dsc;
 
 typedef struct {
     const char *name;
@@ -2114,12 +2119,33 @@ typedef struct {
     app_ui_page_t page;
     const char *param;
     lv_color_t fill;
+    lv_color_t press_fill;
     lv_color_t fg;
+    int16_t base_x;
+    int16_t base_y;
+    int8_t press_dx;
+    int8_t press_dy;
 } launcher_entry_t;
+
+static void on_launcher_press_fx(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t *obj = lv_event_get_target(e);
+    const launcher_entry_t *en = (const launcher_entry_t *)lv_event_get_user_data(e);
+    if (!obj || !en) return;
+    if (code == LV_EVENT_PRESSED) {
+        lv_obj_set_pos(obj, (lv_coord_t)(en->base_x + en->press_dx),
+                            (lv_coord_t)(en->base_y + en->press_dy));
+        bsp_haptic_play_async(HAP_SELECTION);
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        lv_obj_set_pos(obj, en->base_x, en->base_y);
+    }
+}
 
 static void on_launcher_clicked(lv_event_t *e)
 {
     const launcher_entry_t *en = (const launcher_entry_t *)lv_event_get_user_data(e);
+    bsp_audio_play_tick_async();
     app_ui_nav_go(en->page, en->param);
 }
 
@@ -2140,98 +2166,115 @@ static lv_obj_t *icon_shape(lv_obj_t *parent, int x, int y, int w, int h,
     return o;
 }
 
-static void launcher_vector_icon(lv_obj_t *orb, int kind, lv_color_t fg)
+static void launcher_vector_icon(lv_obj_t *parent, int kind, lv_color_t fg, int ox, int oy)
 {
-    lv_obj_t *canvas = icon_shape(orb, 0, 0, 48, 48, 0, fg, false);
+    lv_obj_t *canvas = icon_shape(parent, 0, 0, 52, 52, 0, fg, false);
     lv_obj_set_style_bg_opa(canvas, LV_OPA_TRANSP, 0);
-    lv_obj_align(canvas, LV_ALIGN_CENTER, 0, -16);
+    lv_obj_align(canvas, LV_ALIGN_CENTER, ox, oy);
     if (kind == 1) { /* Fidget Dial (concentric crown + precision index pip) */
-        icon_shape(canvas, 5, 5, 38, 38, LV_RADIUS_CIRCLE, fg, true);
-        icon_shape(canvas, 17, 17, 14, 14, LV_RADIUS_CIRCLE, fg, true);
-        icon_shape(canvas, 21, 9, 6, 6, LV_RADIUS_CIRCLE, fg, false);
+        icon_shape(canvas, 5, 5, 42, 42, LV_RADIUS_CIRCLE, fg, true);
+        icon_shape(canvas, 18, 18, 16, 16, LV_RADIUS_CIRCLE, fg, true);
+        icon_shape(canvas, 23, 10, 6, 6, LV_RADIUS_CIRCLE, fg, false);
     } else if (kind == 2) { /* Wooden Fish (teardrop body + mouth slit + mallet pip) */
-        icon_shape(canvas, 6, 15, 36, 26, 13, fg, true);
-        icon_shape(canvas, 18, 26, 18, 4, 2, fg, false);
-        icon_shape(canvas, 28, 6, 8, 8, LV_RADIUS_CIRCLE, fg, false);
+        icon_shape(canvas, 6, 16, 40, 28, 14, fg, true);
+        icon_shape(canvas, 19, 28, 20, 4, 2, fg, false);
+        icon_shape(canvas, 31, 6, 8, 8, LV_RADIUS_CIRCLE, fg, false);
     } else { /* Ivory Die (3-pip diagonal) */
-        icon_shape(canvas, 5, 5, 38, 38, 9, fg, true);
-        icon_shape(canvas, 13, 13, 5, 5, LV_RADIUS_CIRCLE, fg, false);
-        icon_shape(canvas, 21, 21, 6, 6, LV_RADIUS_CIRCLE, fg, false);
-        icon_shape(canvas, 30, 30, 5, 5, LV_RADIUS_CIRCLE, fg, false);
+        icon_shape(canvas, 5, 5, 42, 42, 10, fg, true);
+        icon_shape(canvas, 14, 14, 6, 6, LV_RADIUS_CIRCLE, fg, false);
+        icon_shape(canvas, 23, 23, 6, 6, LV_RADIUS_CIRCLE, fg, false);
+        icon_shape(canvas, 32, 32, 6, 6, LV_RADIUS_CIRCLE, fg, false);
     }
 }
 
 static void build_launcher(lv_obj_t *parent)
 {
-    const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
+    bool dark = app_ui_is_dark();
+    const app_ui_theme_t *th = app_ui_theme_get(dark);
 
     /* Subtle top grabber hinting downward swipe back to HOME */
     lv_obj_t *bar = lv_obj_create(parent);
     lv_obj_set_size(bar, 48, 5);
-    lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 26);
+    lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 18);
     lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(bar, th->separator, 0);
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(bar, 0, 0);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 4 radial ceramic orbs: 1-step access to Fidget Dial, Wooden Fish, Die, Settings */
-    static launcher_entry_t entries[4];
-    entries[0] = (launcher_entry_t){ "棘轮", "", APP_UI_PAGE_STUB, "棘轮", th->pink, th->on_pink };
-    entries[1] = (launcher_entry_t){ "木鱼", "", APP_UI_PAGE_STUB, "木鱼", th->accent, th->on_accent };
-    entries[2] = (launcher_entry_t){ "骰子", "", APP_UI_PAGE_STUB, "骰子", th->green, th->on_green };
-    entries[3] = (launcher_entry_t){ "设置", LV_SYMBOL_SETTINGS, APP_UI_PAGE_SETTINGS, NULL, th->surface, th->label };
+    /* 4 symmetrical MD3E edge-hugging rounded sector wedges (4x4 AA ALPHA_8BIT masks):
+     * TL: 棘轮 (Mist Lavender) | TR: 木鱼 (Warm Apricot)
+     * BL: 骰子 (Soft Sage)     | BR: 设置 (Elevated Warm Charcoal) */
+    static const lv_img_dsc_t *masks[4] = {
+        &launcher_mask_tl_dsc, &launcher_mask_tr_dsc,
+        &launcher_mask_bl_dsc, &launcher_mask_br_dsc,
+    };
+    static const int16_t wx[4] = {  36, 238,  36, 238 };
+    static const int16_t wy[4] = {  36,  36, 238, 238 };
+    /* Shift icon+label inward toward each wedge's optical centroid */
+    static const int8_t cox[4] = {  18, -18,  18, -18 };
+    static const int8_t coy[4] = {  16,  16, -16, -16 };
+    static const int8_t pdx[4] = {   3,  -3,   3,  -3 };
+    static const int8_t pdy[4] = {   3,   3,  -3,  -3 };
 
-    static const int16_t ox[4] = { 76, 252,  76, 252 };
-    static const int16_t oy[4] = { 76,  76, 252, 252 };
+    static launcher_entry_t entries[4];
+    entries[0] = (launcher_entry_t){
+        "棘轮", "", APP_UI_PAGE_STUB, "棘轮",
+        lv_color_hex(0xCFC2F2), lv_color_hex(0xB3A2E0), lv_color_hex(0x2D2246),
+        wx[0], wy[0], pdx[0], pdy[0]
+    };
+    entries[1] = (launcher_entry_t){
+        "木鱼", "", APP_UI_PAGE_STUB, "木鱼",
+        lv_color_hex(0xF8CE95), lv_color_hex(0xE0B173), lv_color_hex(0x462C0E),
+        wx[1], wy[1], pdx[1], pdy[1]
+    };
+    entries[2] = (launcher_entry_t){
+        "骰子", "", APP_UI_PAGE_STUB, "骰子",
+        lv_color_hex(0xCBE3A6), lv_color_hex(0xAFCA86), lv_color_hex(0x233418),
+        wx[2], wy[2], pdx[2], pdy[2]
+    };
+    entries[3] = (launcher_entry_t){
+        "设置", LV_SYMBOL_SETTINGS, APP_UI_PAGE_SETTINGS, NULL,
+        dark ? lv_color_hex(0x2E2F38) : lv_color_hex(0xDCDDE4),
+        dark ? lv_color_hex(0x424452) : lv_color_hex(0xC6C8D2),
+        dark ? lv_color_hex(0xE6E5EC) : lv_color_hex(0x1E2028),
+        wx[3], wy[3], pdx[3], pdy[3]
+    };
+
     for (int i = 0; i < 4; i++) {
         launcher_entry_t *en = &entries[i];
-        lv_obj_t *b = radial_orb_btn(parent, ox[i], oy[i], 138,
-                                     en->fill, en->fg, en->symbol, en->name, NULL, NULL);
-        if (i == 3) {
-            lv_obj_set_style_border_width(b, 1, 0);
-            lv_obj_set_style_border_color(b, th->separator, 0);
+        lv_obj_t *w = lv_img_create(parent);
+        lv_img_set_src(w, masks[i]);
+        lv_obj_set_pos(w, en->base_x, en->base_y);
+        lv_obj_set_style_img_recolor(w, en->fill, 0);
+        lv_obj_set_style_img_recolor(w, en->press_fill, LV_STATE_PRESSED);
+        lv_obj_set_style_img_recolor_opa(w, LV_OPA_COVER, 0);
+        lv_obj_add_flag(w, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_clear_flag(w, LV_OBJ_FLAG_SCROLLABLE);
+
+        if (i < 3) {
+            launcher_vector_icon(w, i + 1, en->fg, cox[i], coy[i] - 18);
+        } else {
+            lv_obj_t *ic = lv_label_create(w);
+            lv_label_set_text(ic, en->symbol);
+            lv_obj_set_style_text_font(ic, &lv_font_montserrat_48, 0);
+            lv_obj_set_style_text_color(ic, en->fg, 0);
+            lv_obj_align(ic, LV_ALIGN_CENTER, cox[i], coy[i] - 18);
+            lv_obj_clear_flag(ic, LV_OBJ_FLAG_CLICKABLE);
         }
-        if (i < 3) launcher_vector_icon(b, i + 1, en->fg);
-        lv_obj_add_event_cb(b, on_launcher_clicked, LV_EVENT_CLICKED, en);
-    }
 
-    /* Glowing center Mist Lavender AI Orb uniting the 4 radial orbs (111px diagonal clearance) */
-    static launcher_entry_t ai_entry;
-    ai_entry = (launcher_entry_t){ "小智", "", APP_UI_PAGE_AI, NULL, th->pink, th->on_pink };
-    lv_obj_t *hub = lv_btn_create(parent);
-    lv_obj_set_size(hub, 96, 96);
-    lv_obj_center(hub);
-    lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(hub, th->pink, 0);
-    lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(hub, 4, 0);
-    lv_obj_set_style_border_color(hub, th->bg, 0);
-    lv_obj_set_style_shadow_width(hub, 0, 0);
-    lv_obj_set_style_pad_all(hub, 0, 0);
-    lv_obj_add_flag(hub, LV_OBJ_FLAG_EVENT_BUBBLE);
-    orb_press_fx(hub, 36);
-    lv_obj_add_event_cb(hub, on_launcher_clicked, LV_EVENT_CLICKED, &ai_entry);
+        lv_obj_t *lbl = lv_label_create(w);
+        lv_label_set_text(lbl, en->name);
+        lv_obj_set_style_text_font(lbl, UI_FONT_CN_BODY, 0);
+        lv_obj_set_style_text_color(lbl, en->fg, 0);
+        lv_obj_align(lbl, LV_ALIGN_CENTER, cox[i], coy[i] + 24);
+        lv_obj_clear_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Minimalist 3-bar acoustic wave emblem + "小智" caption */
-    static const int8_t bx[3] = { -11, 0, 11 };
-    static const int8_t bh[3] = { 12, 22, 12 };
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *wv = lv_obj_create(hub);
-        lv_obj_set_size(wv, 5, bh[i]);
-        lv_obj_align(wv, LV_ALIGN_CENTER, bx[i], -12);
-        lv_obj_set_style_radius(wv, 3, 0);
-        lv_obj_set_style_bg_color(wv, th->on_pink, 0);
-        lv_obj_set_style_bg_opa(wv, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(wv, 0, 0);
-        lv_obj_clear_flag(wv, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(w, on_launcher_press_fx, LV_EVENT_PRESSED, en);
+        lv_obj_add_event_cb(w, on_launcher_press_fx, LV_EVENT_RELEASED, en);
+        lv_obj_add_event_cb(w, on_launcher_press_fx, LV_EVENT_PRESS_LOST, en);
+        lv_obj_add_event_cb(w, on_launcher_clicked, LV_EVENT_CLICKED, en);
     }
-    lv_obj_t *hub_lbl = lv_label_create(hub);
-    lv_label_set_text(hub_lbl, "小智");
-    lv_obj_set_style_text_font(hub_lbl, UI_FONT_CN_CAPTION, 0);
-    lv_obj_set_style_text_color(hub_lbl, th->on_pink, 0);
-    lv_obj_align(hub_lbl, LV_ALIGN_CENTER, 0, 18);
-    lv_obj_clear_flag(hub_lbl, LV_OBJ_FLAG_CLICKABLE);
 }
 
 /* V6 home swipe-left overview using chord-constrained info rows and real state. */

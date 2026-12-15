@@ -157,7 +157,7 @@ static void low_battery_boot_guard(bsp_battery_info_t *bat, bool *mag_chg)
         snprintf(vbuf, sizeof(vbuf), "%d.%02d V",
                  bat->voltage_mv / 1000, (bat->voltage_mv % 1000) / 10);
         lv_label_set_text(lbl_v, vbuf);
-        lv_label_set_text(lbl_src, bat->charging ? "LOW BAT · USB-C" : "LOW BAT · DOCK");
+        lv_label_set_text(lbl_src, bat->charging ? "LOW BAT - USB-C" : "LOW BAT - DOCK");
         lv_refr_now(bsp_display_get_lv_disp());
         bsp_display_unlock();
         bsp_display_set_brightness(12);
@@ -234,8 +234,8 @@ static void low_battery_boot_guard(bsp_battery_info_t *bat, bool *mag_chg)
                      bat->voltage_mv / 1000, (bat->voltage_mv % 1000) / 10);
             lv_label_set_text(lbl_v, vbuf);
             lv_label_set_text(lbl_src,
-                              bat->charging ? "LOW BAT · USB-C"
-                                            : (*mag_chg ? "LOW BAT · DOCK" : "UNPLUGGED"));
+                              bat->charging ? "LOW BAT - USB-C"
+                                            : (*mag_chg ? "LOW BAT - DOCK" : "UNPLUGGED"));
             bsp_display_unlock();
         }
     }

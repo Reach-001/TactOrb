@@ -56,7 +56,12 @@ static void IRAM_ATTR spi_post_trans_cb(spi_transaction_t *t)
 {
     if (t->user != NULL) {
         s_isr_cnt++;
-        lv_disp_flush_ready((lv_disp_drv_t *)t->user);
+        /* Do NOT call lv_disp_flush_ready() here: it lives in Flash and this ISR
+         * runs from IRAM, so it would crash while the Flash cache is disabled
+         * (NVS writes / OTA). Clear the flags directly (draw_buf is in DRAM). */
+        lv_disp_drv_t *drv = (lv_disp_drv_t *)t->user;
+        drv->draw_buf->flushing = 0;
+        drv->draw_buf->flushing_last = 0;
     }
 }
 
@@ -154,6 +159,8 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
     s_color_trans.base.tx_buffer = color_map;
     s_color_trans.base.user = drv;
 
+    /* Sample before queueing: the DMA ISR may clear flushing_last immediately */
+    bool is_last = lv_disp_flush_is_last(drv);
     esp_err_t err = spi_device_queue_trans(s_spi_dev, &s_color_trans.base, pdMS_TO_TICKS(200));
     s_lvgl_stage = 23;
     if (err == ESP_OK) {
@@ -163,7 +170,7 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
         lv_disp_flush_ready(drv);
     }
 
-    if (lv_disp_flush_is_last(drv)) {
+    if (is_last) {
         int64_t now = esp_timer_get_time();
         uint32_t dt = (uint32_t)(now - s_frame_start_us);
         s_last_frame_us = dt;

@@ -616,7 +616,7 @@ static void ai_overlay_sync_pill(void)
 
     bsp_ai_status_t st = {0};
     bsp_ai_get_status(&st);
-    const char *title = "小智助手";
+    const char *title = "TactOrb 助手";
     const char *sub = st.subtitle[0] ? st.subtitle : "";
     switch (st.state) {
     case BSP_AI_STATE_CONNECTING: title = "正在连接"; break;
@@ -627,7 +627,7 @@ static void ai_overlay_sync_pill(void)
     case BSP_AI_STATE_LISTENING:  title = "正在聆听"; break;
     case BSP_AI_STATE_THINKING:   title = "思考中…"; break;
     case BSP_AI_STATE_SPEAKING:   title = "回答中"; break;
-    case BSP_AI_STATE_READY:      title = "小智待命"; break;
+    case BSP_AI_STATE_READY:      title = "TactOrb 待命"; break;
     case BSP_AI_STATE_ERROR:
         title = "连接异常";
         if (!sub[0]) sub = "轻点重试 · 短按退出";

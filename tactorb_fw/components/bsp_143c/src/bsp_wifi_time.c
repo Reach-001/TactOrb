@@ -668,7 +668,7 @@ static const char PORTAL_HTML[] =
 "<input id='ts' name='ts' type='hidden' value='0'>"
 "<button type='submit'>保存并连接</button></form>"
 "<hr style='border:0;border-top:1px solid #2e2c3a;margin:18px 0 12px'>"
-"<label>AI 小智服务器地址 (OTA 或 ws://)</label>"
+"<label>TactOrb AI 服务器地址 (OTA 或 ws://)</label>"
 "<input id='ai_url' maxlength='180' placeholder='http://8.137.126.255:8003/xiaozhi/ota/'>"
 "<div style='display:flex;gap:8px;margin-top:8px'>"
 "<button type='button' class='sub' style='margin:0;padding:8px;font-size:12px' onclick=\"setAi('http://8.137.126.255:8003/xiaozhi/ota/')\">阿里云自建</button>"

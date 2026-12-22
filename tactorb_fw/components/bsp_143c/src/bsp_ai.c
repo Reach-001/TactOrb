@@ -1351,7 +1351,7 @@ static void session_connect(void)
         return;
     }
 
-    set_state_text(BSP_AI_STATE_CONNECTING, "正在连接小智…", NULL);
+    set_state_text(BSP_AI_STATE_CONNECTING, "正在连接 TactOrb…", NULL);
 
     /* 3. Resolve WebSocket config via OTA HTTP POST (or direct ws:// bypass) */
     char url[256] = {0};
@@ -1373,7 +1373,7 @@ static void session_connect(void)
         if (err != ESP_OK) {
             esp_xiaozhi_chat_free_info(&info);
             ESP_LOGW(TAG, "OTA fetch failed (%s): %s", url, esp_err_to_name(err));
-            set_state_text(BSP_AI_STATE_ERROR, "无法连接小智服务器", "ota_fail");
+            set_state_text(BSP_AI_STATE_ERROR, "无法连接 TactOrb 服务器", "ota_fail");
             return;
         }
         if (info.has_activation_code && info.activation_code && info.activation_code[0]) {
@@ -1529,7 +1529,7 @@ static void ai_ctrl_task(void *arg)
             if (cur == BSP_AI_STATE_ERROR || cur == BSP_AI_STATE_ACTIVATING ||
                 cur == BSP_AI_STATE_IDLE || s_chat == 0) {
                 s_session_gen++;
-                set_state_text(BSP_AI_STATE_CONNECTING, "正在连接小智…", NULL);
+                set_state_text(BSP_AI_STATE_CONNECTING, "正在连接 TactOrb…", NULL);
                 session_connect();
                 break;
             }
@@ -1633,7 +1633,7 @@ esp_err_t bsp_ai_enter(void)
     s_session_gen++;
     s_want_session = true;
     /* Immediately publish CONNECTING so Core 1 UI never flashes stale IDLE/ERROR from prior session */
-    set_state_text(BSP_AI_STATE_CONNECTING, "正在连接小智…", NULL);
+    set_state_text(BSP_AI_STATE_CONNECTING, "正在连接 TactOrb…", NULL);
     post_cmd(AI_CMD_ENTER);
     return ESP_OK;
 }

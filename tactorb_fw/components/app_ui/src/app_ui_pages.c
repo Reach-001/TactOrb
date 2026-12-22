@@ -8,6 +8,7 @@
 #include "bsp_audio.h"
 #include "bsp_display.h"
 #include "bsp_haptic.h"
+#include "bsp_ioexp.h"
 #include "bsp_nfc.h"
 #include "bsp_power.h"
 #include "bsp_wifi_time.h"
@@ -359,9 +360,17 @@ static void face_bat_text(char *buf, size_t n, uint8_t *pct_out, bool *charging_
 {
     bsp_battery_info_t bat = {0};
     if (bsp_power_read_battery(&bat) == ESP_OK) {
+        bool mag_chg = false;
+        if (bsp_ioexp_is_ready()) {
+            bsp_ioexp_status_t io = {0};
+            if (bsp_ioexp_read_status(&io) == ESP_OK && io.ready) {
+                mag_chg = io.mag_charging;
+            }
+        }
+        bool is_chg = bat.charging || mag_chg;
         if (pct_out) *pct_out = bat.percent;
-        if (charging_out) *charging_out = bat.charging;
-        if (bat.charging) {
+        if (charging_out) *charging_out = is_chg;
+        if (is_chg) {
             snprintf(buf, n, "%u%% · 充电中", (unsigned)bat.percent);
         } else {
             snprintf(buf, n, "%u%%", (unsigned)bat.percent);
@@ -2488,12 +2497,12 @@ static const char *ai_state_title(bsp_ai_state_t st)
     switch (st) {
     case BSP_AI_STATE_CONNECTING: return "连接中…";
     case BSP_AI_STATE_ACTIVATING: return "设备绑定";
-    case BSP_AI_STATE_READY:      return "小智待命";
+    case BSP_AI_STATE_READY:      return "TactOrb 待命";
     case BSP_AI_STATE_LISTENING:  return "正在聆听";
     case BSP_AI_STATE_THINKING:   return "思考中…";
-    case BSP_AI_STATE_SPEAKING:   return "小智回答中";
+    case BSP_AI_STATE_SPEAKING:   return "TactOrb 回答中";
     case BSP_AI_STATE_ERROR:      return "暂未连接";
-    default:                      return "小智助手";
+    default:                      return "TactOrb 助手";
     }
 }
 
@@ -3197,7 +3206,7 @@ static void build_ai(lv_obj_t *parent)
 
     /* 5. Live Chinese subtitle area (3 lines spacious when hint auto-hides) */
     s_ai_notice_lbl = lv_label_create(parent);
-    lv_label_set_text(s_ai_notice_lbl, "正在连接小智…");
+    lv_label_set_text(s_ai_notice_lbl, "正在连接 TactOrb…");
     lv_obj_set_size(s_ai_notice_lbl, 336, 94);
     lv_label_set_long_mode(s_ai_notice_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(s_ai_notice_lbl, UI_FONT_CN_BODY, 0);
@@ -4614,8 +4623,67 @@ static lv_obj_t *s_dock_eye_l = NULL;
 static lv_obj_t *s_dock_eye_r = NULL;
 static bool s_dock_smile = false;
 static uint32_t s_dock_last_bat_ms = 0;
+static uint32_t s_dock_next_blink_ms = 0;
+static bool s_dock_arc_swept = false;
 
 static void build_dock_content(void);
+static void tick_dock(void);
+
+static void dock_arc_val_cb(void *var, int32_t v)
+{
+    if (!var || (lv_obj_t *)var != s_dock_arc) return;
+    lv_arc_set_value((lv_obj_t *)var, (int16_t)LV_CLAMP(0, v, 100));
+}
+
+static void dock_arc_breathe_cb(void *var, int32_t v)
+{
+    if (!var || (lv_obj_t *)var != s_dock_arc) return;
+    lv_opa_t opa = (lv_opa_t)LV_CLAMP(110, v, 255);
+    lv_obj_set_style_arc_opa(s_dock_arc, opa, LV_PART_INDICATOR);
+    if (s_dock_bat_lbl) {
+        lv_opa_t lbl_opa = (lv_opa_t)(165 + ((int)(opa - 110) * 90) / 145);
+        lv_obj_set_style_text_opa(s_dock_bat_lbl, lbl_opa, 0);
+    }
+}
+
+static void dock_eye_blink_cb(void *var, int32_t h)
+{
+    (void)var;
+    if (!s_dock_eye_l || !s_dock_eye_r) return;
+    lv_coord_t hh = (lv_coord_t)LV_CLAMP(6, h, 68);
+    lv_coord_t y = (lv_coord_t)(220 - hh / 2);
+    lv_coord_t rad = (hh < 26) ? (hh / 2) : 13;
+    lv_obj_set_height(s_dock_eye_l, hh);
+    lv_obj_set_y(s_dock_eye_l, y);
+    lv_obj_set_style_radius(s_dock_eye_l, rad, 0);
+    lv_obj_set_height(s_dock_eye_r, hh);
+    lv_obj_set_y(s_dock_eye_r, y);
+    lv_obj_set_style_radius(s_dock_eye_r, rad, 0);
+}
+
+static void dock_eye_glow_cb(void *var, int32_t v)
+{
+    (void)var;
+    if (!s_dock_eye_l || !s_dock_eye_r) return;
+    lv_opa_t opa = (lv_opa_t)LV_CLAMP(170, v, 255);
+    lv_obj_set_style_bg_opa(s_dock_eye_l, opa, 0);
+    lv_obj_set_style_bg_opa(s_dock_eye_r, opa, 0);
+}
+
+static void dock_fade_text_cb(void *var, int32_t v)
+{
+    if (!var) return;
+    lv_obj_set_style_text_opa((lv_obj_t *)var, (lv_opa_t)LV_CLAMP(0, v, 255), 0);
+}
+
+static void dock_stop_anims(void)
+{
+    if (s_dock_arc) lv_anim_del(s_dock_arc, NULL);
+    if (s_dock_eye_l) lv_anim_del(s_dock_eye_l, NULL);
+    if (s_dock_eye_r) lv_anim_del(s_dock_eye_r, NULL);
+    if (s_dock_time_lbl) lv_anim_del(s_dock_time_lbl, NULL);
+    if (s_dock_bat_lbl) lv_anim_del(s_dock_bat_lbl, NULL);
+}
 
 static void on_dock_ai_clicked(lv_event_t *e)
 {
@@ -4631,11 +4699,13 @@ static void on_dock_toggle_mode(lv_event_t *e)
     bsp_haptic_play_async(HAP_SELECTION);
     bsp_audio_play_tick_async();
     build_dock_content();
+    tick_dock();
 }
 
 static void build_dock_content(void)
 {
     if (!s_dock_root) return;
+    dock_stop_anims();
     lv_obj_clean(s_dock_root);
     s_dock_time_lbl = NULL;
     s_dock_bat_lbl = NULL;
@@ -4643,6 +4713,8 @@ static void build_dock_content(void)
     s_dock_eye_l = NULL;
     s_dock_eye_r = NULL;
     s_dock_last_bat_ms = 0;
+    s_dock_arc_swept = false;
+    s_dock_next_blink_ms = lv_tick_get() + 1800 + (esp_random() % 1600);
 
     const app_ui_theme_t *th = app_ui_theme_get(app_ui_is_dark());
 
@@ -4664,8 +4736,20 @@ static void build_dock_content(void)
     lv_obj_set_style_border_width(s_dock_arc, 0, 0);
     lv_obj_clear_flag(s_dock_arc, LV_OBJ_FLAG_CLICKABLE);
 
+    /* Continuous subtle breathing pulse on the outer charging ring */
+    lv_anim_t a_br;
+    lv_anim_init(&a_br);
+    lv_anim_set_var(&a_br, s_dock_arc);
+    lv_anim_set_exec_cb(&a_br, dock_arc_breathe_cb);
+    lv_anim_set_values(&a_br, 255, 130);
+    lv_anim_set_time(&a_br, 1500);
+    lv_anim_set_playback_time(&a_br, 1500);
+    lv_anim_set_repeat_count(&a_br, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_path_cb(&a_br, lv_anim_path_ease_in_out);
+    lv_anim_start(&a_br);
+
     if (s_dock_smile) {
-        /* Minimalist OLED Glowing Companion Eyes (zero clunky circle/button) */
+        /* Minimalist OLED Glowing Companion Eyes (with gentle glow + natural blinking) */
         s_dock_eye_l = lv_obj_create(s_dock_root);
         lv_obj_set_size(s_dock_eye_l, 26, 68);
         lv_obj_set_pos(s_dock_eye_l, 152, 186);
@@ -4684,6 +4768,28 @@ static void build_dock_content(void)
         lv_obj_set_style_border_width(s_dock_eye_r, 0, 0);
         lv_obj_clear_flag(s_dock_eye_r, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
+        /* Eyes open smoothly on entry */
+        lv_anim_t a_open;
+        lv_anim_init(&a_open);
+        lv_anim_set_var(&a_open, s_dock_eye_l);
+        lv_anim_set_exec_cb(&a_open, dock_eye_blink_cb);
+        lv_anim_set_values(&a_open, 8, 68);
+        lv_anim_set_time(&a_open, 240);
+        lv_anim_set_path_cb(&a_open, lv_anim_path_overshoot);
+        lv_anim_start(&a_open);
+
+        /* Soft warm breathing glow on companion eyes */
+        lv_anim_t a_glow;
+        lv_anim_init(&a_glow);
+        lv_anim_set_var(&a_glow, s_dock_eye_r);
+        lv_anim_set_exec_cb(&a_glow, dock_eye_glow_cb);
+        lv_anim_set_values(&a_glow, 255, 185);
+        lv_anim_set_time(&a_glow, 1800);
+        lv_anim_set_playback_time(&a_glow, 1800);
+        lv_anim_set_repeat_count(&a_glow, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_path_cb(&a_glow, lv_anim_path_ease_in_out);
+        lv_anim_start(&a_glow);
+
         s_dock_bat_lbl = lv_label_create(s_dock_root);
         lv_label_set_text(s_dock_bat_lbl, "充电中");
         lv_obj_set_width(s_dock_bat_lbl, 240);
@@ -4701,7 +4807,17 @@ static void build_dock_content(void)
         lv_obj_set_style_text_font(s_dock_time_lbl, UI_FONT_DISPLAY_116, 0);
         lv_obj_set_style_text_color(s_dock_time_lbl, th->label, 0);
         lv_obj_set_style_text_align(s_dock_time_lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_opa(s_dock_time_lbl, LV_OPA_TRANSP, 0);
         lv_obj_clear_flag(s_dock_time_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_anim_t a_fade;
+        lv_anim_init(&a_fade);
+        lv_anim_set_var(&a_fade, s_dock_time_lbl);
+        lv_anim_set_exec_cb(&a_fade, dock_fade_text_cb);
+        lv_anim_set_values(&a_fade, 0, 255);
+        lv_anim_set_time(&a_fade, 260);
+        lv_anim_set_path_cb(&a_fade, lv_anim_path_ease_out);
+        lv_anim_start(&a_fade);
 
         s_dock_bat_lbl = lv_label_create(s_dock_root);
         lv_label_set_text(s_dock_bat_lbl, "充电中");
@@ -4722,9 +4838,9 @@ static void build_dock_content(void)
     lv_obj_clear_flag(hit, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(hit, on_dock_toggle_mode, LV_EVENT_CLICKED, NULL);
 
-    /* Subtle bottom XiaoZhi desktop companion voice pill (sits above full-screen toggle) */
+    /* Subtle bottom TactOrb desktop companion voice pill (sits above full-screen toggle) */
     lv_obj_t *ai_pill = lv_btn_create(s_dock_root);
-    lv_obj_set_size(ai_pill, 126, 42);
+    lv_obj_set_size(ai_pill, 148, 42);
     lv_obj_align(ai_pill, LV_ALIGN_BOTTOM_MID, 0, -34);
     lv_obj_set_style_radius(ai_pill, 21, 0);
     lv_obj_set_style_bg_color(ai_pill, th->surface, 0);
@@ -4739,14 +4855,14 @@ static void build_dock_content(void)
 
     lv_obj_t *ai_dot = lv_obj_create(ai_pill);
     lv_obj_set_size(ai_dot, 8, 8);
-    lv_obj_align(ai_dot, LV_ALIGN_LEFT_MID, 22, 0);
+    lv_obj_align(ai_dot, LV_ALIGN_LEFT_MID, 18, 0);
     lv_obj_set_style_radius(ai_dot, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(ai_dot, th->pink, 0);
     lv_obj_set_style_border_width(ai_dot, 0, 0);
     lv_obj_clear_flag(ai_dot, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *ai_lbl = lv_label_create(ai_pill);
-    lv_label_set_text(ai_lbl, "小智");
+    lv_label_set_text(ai_lbl, "TactOrb");
     lv_obj_set_style_text_font(ai_lbl, UI_FONT_CN_CAPTION, 0);
     lv_obj_set_style_text_color(ai_lbl, th->pink, 0);
     lv_obj_align(ai_lbl, LV_ALIGN_CENTER, 8, 0);
@@ -4771,13 +4887,44 @@ static void tick_dock(void)
         }
     }
     uint32_t ms = lv_tick_get();
+    /* Natural periodic blink for companion eyes */
+    if (s_dock_smile && s_dock_eye_l && s_dock_eye_r &&
+        s_dock_next_blink_ms && (int32_t)(ms - s_dock_next_blink_ms) >= 0) {
+        s_dock_next_blink_ms = ms + 2800 + (esp_random() % 2200);
+        lv_anim_del(s_dock_eye_l, dock_eye_blink_cb);
+        lv_anim_t a_blink;
+        lv_anim_init(&a_blink);
+        lv_anim_set_var(&a_blink, s_dock_eye_l);
+        lv_anim_set_exec_cb(&a_blink, dock_eye_blink_cb);
+        lv_anim_set_values(&a_blink, 68, 6);
+        lv_anim_set_time(&a_blink, 100);
+        lv_anim_set_playback_time(&a_blink, 140);
+        lv_anim_set_playback_delay(&a_blink, 30);
+        lv_anim_set_path_cb(&a_blink, lv_anim_path_ease_in_out);
+        lv_anim_start(&a_blink);
+    }
     if (ms - s_dock_last_bat_ms >= 5000 || s_dock_last_bat_ms == 0) {
         s_dock_last_bat_ms = ms ? ms : 1;
         char buf[32];
         uint8_t pct = 0;
         bool charging = false;
         face_bat_text(buf, sizeof(buf), &pct, &charging);
-        if (s_dock_arc) lv_arc_set_value(s_dock_arc, pct);
+        if (s_dock_arc) {
+            int16_t cur = lv_arc_get_value(s_dock_arc);
+            if (!s_dock_arc_swept || cur != (int16_t)pct) {
+                uint32_t dur = s_dock_arc_swept ? 350U : 680U;
+                s_dock_arc_swept = true;
+                lv_anim_del(s_dock_arc, dock_arc_val_cb);
+                lv_anim_t a_val;
+                lv_anim_init(&a_val);
+                lv_anim_set_var(&a_val, s_dock_arc);
+                lv_anim_set_exec_cb(&a_val, dock_arc_val_cb);
+                lv_anim_set_values(&a_val, cur, (int32_t)pct);
+                lv_anim_set_time(&a_val, dur);
+                lv_anim_set_path_cb(&a_val, lv_anim_path_ease_out);
+                lv_anim_start(&a_val);
+            }
+        }
         if (s_dock_bat_lbl && strcmp(lv_label_get_text(s_dock_bat_lbl), buf) != 0) {
             lv_label_set_text(s_dock_bat_lbl, buf);
         }
@@ -4962,12 +5109,15 @@ void app_ui_pages_cleanup_subpage(void)
     s_quick_vol_hold_fired = false;
     s_quick_vol_hold_moved = false;
     s_wifi_root = NULL;
+    dock_stop_anims();
     s_dock_root = NULL;
     s_dock_time_lbl = NULL;
     s_dock_bat_lbl = NULL;
     s_dock_arc = NULL;
     s_dock_eye_l = NULL;
     s_dock_eye_r = NULL;
+    s_dock_next_blink_ms = 0;
+    s_dock_arc_swept = false;
     if (s_ai_anim_timer) {
         lv_timer_del(s_ai_anim_timer);
         s_ai_anim_timer = NULL;
